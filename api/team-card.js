@@ -609,7 +609,7 @@ export default async function handler(request) {
         width: "100%",
         flex: 1,
         flexDirection: "column",
-        justifyContent: "space-evenly",
+        justifyContent: "space-around",
         alignItems: "center",
         backgroundColor: "#0b4a34",
         backgroundImage: "linear-gradient(180deg, #0b4a34 0%, #0e5c41 25%, #0b4a34 50%, #0e5c41 75%, #0a422f 100%)",
@@ -677,7 +677,7 @@ export default async function handler(request) {
         ),
         h("div", {
           width: "100%",
-          justifyContent: "space-evenly",
+          justifyContent: "space-around",
           alignItems: "center",
           gap: 16
         },
