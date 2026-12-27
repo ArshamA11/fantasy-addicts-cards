@@ -1,8 +1,1 @@
-{
-  "functions": {
-    "api/team-card.js": {
-      "maxDuration": 15,
-      "memory": 1024
-    }
-  }
-}
+{}
