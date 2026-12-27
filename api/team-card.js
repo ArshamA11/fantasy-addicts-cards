@@ -109,6 +109,73 @@ async function fetchImageDataUri(url, timeoutMs = 2600) {
   }
 }
 
+async function getElementPhotoMaps() {
+  const now = Date.now();
+  if (globalThis.__faElCodeCache && (now - globalThis.__faElCodeCache.ts < 10 * 60 * 1000)) {
+    return globalThis.__faElCodeCache.data;
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const res = await fetch(`${SITE_URL}/data/_fpl_elements.json`, {
+      headers: { "User-Agent": "FantasyAddictsCard/4.0" },
+      signal: ctrl.signal
+    });
+    if (!res.ok) return globalThis.__faElCodeCache ? globalThis.__faElCodeCache.data : null;
+    const data = await res.json();
+    const byNameClub = {};
+    const byName = {};
+    const elObj = (data && data.el) || {};
+    for (const k of Object.keys(elObj)) {
+      const row = elObj[k];
+      if (!Array.isArray(row) || row.length < 6) continue;
+      const code = Number(row[5] || 0);
+      if (code <= 0) continue;
+      const nm = String(row[0] || "").trim().toLowerCase();
+      const nmShort = nm.slice(0, 14);
+      const cl = String(row[2] || "").trim().toUpperCase();
+      if (nm) {
+        if (cl) {
+          byNameClub[`${nm}|${cl}`] = code;
+          byNameClub[`${nmShort}|${cl}`] = code;
+        }
+        if (!byName[nm]) byName[nm] = code;
+        if (!byName[nmShort]) byName[nmShort] = code;
+      }
+    }
+    const packed = { byNameClub, byName };
+    globalThis.__faElCodeCache = { ts: now, data: packed };
+    return packed;
+  } catch (e) {
+    return globalThis.__faElCodeCache ? globalThis.__faElCodeCache.data : null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function lookupPlayerPhotoCode(player, maps) {
+  if (!player) return 0;
+  if (player.code > 0) return Number(player.code);
+  if (!maps) return 0;
+  const nm = String(player.name || "").trim().toLowerCase();
+  const cl = String(player.club || "").trim().toUpperCase();
+  return Number(maps.byNameClub[`${nm}|${cl}`] || maps.byName[nm] || 0);
+}
+
+async function fetchPlayerCutoutUri(code, preferLarge = false) {
+  const c = Number(code || 0);
+  if (c <= 0) return null;
+  const primary = preferLarge
+    ? `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`
+    : `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`;
+  const secondary = preferLarge
+    ? `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`
+    : `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`;
+  let uri = await fetchImageDataUri(primary, 2400);
+  if (!uri) uri = await fetchImageDataUri(secondary, 2000);
+  return uri;
+}
+
 function makeFallbackJerseySvg(isGk) {
   const fill = isGk ? "#f59e0b" : "#1e3a5f";
   const stroke = isGk ? "#fde68a" : "#38bdf8";
@@ -377,28 +444,43 @@ export default async function handler(request) {
       ? "STAR OF GW"
       : "CAPTAIN";
 
+    const showPitchFaces = searchParams.get("faces") === "1";
+    const codeMaps = await getElementPhotoMaps();
+    for (const c of model.cards) {
+      c.photoCode = lookupPlayerPhotoCode(c, codeMaps);
+    }
+    const resolvedHeroCode = model.heroCode > 0 ? model.heroCode : (heroPlayer ? (heroPlayer.photoCode || 0) : 0);
+
     const shirtKeySet = new Set();
     for (const c of model.cards) {
       if (c.tc > 0) shirtKeySet.add(`${c.tc}_${c.pos === 1 ? 1 : 0}`);
     }
     const shirtMap = {};
+    const faceMap = {};
     const tasks = Array.from(shirtKeySet).map(async (k) => {
       const [tc, isGk] = k.split("_");
       shirtMap[k] = await fetchImageDataUri(`${SITE_URL}/assets/shirts/shirt_${tc}${isGk === "1" ? "_1" : ""}.png`, 2400);
     });
 
     let heroPhotoUri = null;
-    if (model.heroCode > 0) {
+    if (resolvedHeroCode > 0) {
       tasks.push((async () => {
-        heroPhotoUri = await fetchImageDataUri(
-          `https://resources.premierleague.com/premierleague/photos/players/250x250/p${model.heroCode}.png`,
-          2200
-        );
+        heroPhotoUri = await fetchPlayerCutoutUri(resolvedHeroCode, true);
       })());
+    }
+    if (showPitchFaces) {
+      const faceCodes = new Set(model.cards.map(c => c.photoCode).filter(x => x > 0));
+      for (const fc of faceCodes) {
+        tasks.push((async () => {
+          faceMap[fc] = await fetchPlayerCutoutUri(fc, false);
+        })());
+      }
     }
     await Promise.all(tasks);
 
-    const getShirt = (c) => shirtMap[`${c.tc}_${c.pos === 1 ? 1 : 0}`] || null;
+    const getShirt = (c) => (showPitchFaces && c.photoCode > 0 && faceMap[c.photoCode])
+      ? faceMap[c.photoCode]
+      : (shirtMap[`${c.tc}_${c.pos === 1 ? 1 : 0}`] || null);
     const formationRows = [1, 2, 3, 4].filter(p => startersByPos[p].length > 0);
     const chipName = CHIP_LABELS[model.chipCode] || "";
     const isBB = model.chipCode === "bboost";
