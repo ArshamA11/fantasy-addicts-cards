@@ -21,14 +21,7 @@ const CLUB_TC_MAP = {
 };
 
 const PHOTO_CANDIDATES = [
-  "https://resources.premierleague.com/premierleague26/photos/players/110x140/{c}.png",
-  "https://resources.premierleague.com/premierleague26/photos/players/250x250/{c}.png",
-  "https://resources.premierleague.com/premierleague26/photos/players/110x140/p{c}.png",
-  "https://resources.premierleague.com/premierleague26/photos/players/250x250/p{c}.png",
   "https://resources.premierleague.com/premierleague25/photos/players/110x140/{c}.png",
-  "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png",
-  "https://resources.premierleague.com/premierleague25/photos/players/110x140/p{c}.png",
-  "https://resources.premierleague.com/premierleague25/photos/players/250x250/p{c}.png",
   "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png",
   "https://resources.premierleague.com/premierleague/photos/players/250x250/p{c}.png"
 ];
@@ -186,7 +179,7 @@ async function detectLivePhotoTemplates(maps, bypassCache = false) {
   const finalList = working.length
     ? [...working, "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png"]
     : [
-        "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png",
+        "https://resources.premierleague.com/premierleague25/photos/players/110x140/{c}.png",
         "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png"
       ];
   globalThis.__faTplCache = { ts: now, tpls: finalList, probeCode, results };
@@ -326,10 +319,10 @@ async function fetchPlayerCutoutUri(code, tpls, altUrl = "") {
 
   // [2] Cross-generation sweep (1 per generation: pl26 -> pl25 -> legacy) so no season is ever skipped!
   const list = [];
-  const primary = (tpls && tpls[0]) || "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png";
+  const primary = (tpls && tpls[0]) || "https://resources.premierleague.com/premierleague25/photos/players/110x140/{c}.png";
   list.push(primary);
   const pl25 = (tpls || []).find(t => t.includes("/premierleague25/") && t !== primary) ||
-               "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png";
+               "https://resources.premierleague.com/premierleague25/photos/players/110x140/{c}.png";
   if (!list.includes(pl25)) list.push(pl25);
   const legacy = (tpls || []).find(t => t.includes("/premierleague/") && t !== primary) ||
                  "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png";
@@ -576,9 +569,22 @@ export default async function handler(request) {
     if (isDebug) {
       const maps = await getElementPhotoMaps(true);
       const tpls = await detectLivePhotoTemplates(maps, true);
+      const qPlayer = normName(searchParams.get("player") || "");
+      let playerCheck = null;
+      if (qPlayer && maps) {
+        const hitName = Object.keys(maps.byName).find(k => k.includes(qPlayer)) || "";
+        const hitCode = hitName ? maps.byName[hitName] : 0;
+        const hitAlt = hitName ? (maps.altByName[hitName] || (hitCode ? maps.altByCode[hitCode] : "") || "") : "";
+        const plUrl = hitCode ? `https://resources.premierleague.com/premierleague25/photos/players/110x140/${hitCode}.png` : "";
+        const [plSt, altSt] = await Promise.all([
+          plUrl ? fetch(plUrl, { method: "HEAD", headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0) : Promise.resolve(0),
+          hitAlt ? fetch(hitAlt, { method: "HEAD", headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0) : Promise.resolve(0)
+        ]);
+        playerCheck = { query: qPlayer, matched: hitName, code: hitCode, pl25_110x140_status: plSt, alt_url: hitAlt, alt_status: altSt };
+      }
       return new Response(JSON.stringify({
         ok: true,
-        runtime: "edge-v8",
+        runtime: "edge-v10",
         elapsed_ms: Date.now() - t0,
         feed_gw: maps ? maps.gw : null,
         total_players_in_feed: maps ? maps.totalRows : 0,
@@ -586,7 +592,8 @@ export default async function handler(request) {
         players_with_alt_espn_photo: maps ? maps.altCount : 0,
         probe_code: globalThis.__faTplCache ? globalThis.__faTplCache.probeCode : null,
         selected_templates: tpls.slice(0, 3),
-        cdn_probe_matrix: globalThis.__faTplCache ? globalThis.__faTplCache.results : []
+        cdn_probe_matrix: globalThis.__faTplCache ? globalThis.__faTplCache.results : [],
+        player_check: playerCheck
       }, null, 2), { status: 200, headers: { "Content-Type": "application/json" } });
     }
 
