@@ -109,16 +109,17 @@ async function fetchImageDataUri(url, timeoutMs = 2600) {
   }
 }
 
-async function getElementPhotoMaps() {
+async function getElementPhotoMaps(bypassCache = false) {
   const now = Date.now();
-  if (globalThis.__faElCodeCache && (now - globalThis.__faElCodeCache.ts < 10 * 60 * 1000)) {
+  if (!bypassCache && globalThis.__faElCodeCache && globalThis.__faElCodeCache.count > 0 && (now - globalThis.__faElCodeCache.ts < 5 * 60 * 1000)) {
     return globalThis.__faElCodeCache.data;
   }
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 3500);
   try {
-    const res = await fetch(`${SITE_URL}/data/_fpl_elements.json`, {
-      headers: { "User-Agent": "FantasyAddictsCard/4.0" },
+    const bucket = Math.floor(now / 60000);
+    const res = await fetch(`${SITE_URL}/data/_fpl_elements.json?v=${bypassCache ? now : bucket}`, {
+      headers: { "User-Agent": "FantasyAddictsCard/5.0" },
       signal: ctrl.signal
     });
     if (!res.ok) return globalThis.__faElCodeCache ? globalThis.__faElCodeCache.data : null;
@@ -126,11 +127,17 @@ async function getElementPhotoMaps() {
     const byNameClub = {};
     const byName = {};
     const elObj = (data && data.el) || {};
+    let totalRows = 0;
+    let codeCount = 0;
+    let sampleRow = null;
     for (const k of Object.keys(elObj)) {
+      totalRows++;
       const row = elObj[k];
+      if (!sampleRow) sampleRow = { id: k, row };
       if (!Array.isArray(row) || row.length < 6) continue;
       const code = Number(row[5] || 0);
       if (code <= 0) continue;
+      codeCount++;
       const nm = String(row[0] || "").trim().toLowerCase();
       const nmShort = nm.slice(0, 14);
       const cl = String(row[2] || "").trim().toUpperCase();
@@ -143,8 +150,10 @@ async function getElementPhotoMaps() {
         if (!byName[nmShort]) byName[nmShort] = code;
       }
     }
-    const packed = { byNameClub, byName };
-    globalThis.__faElCodeCache = { ts: now, data: packed };
+    const packed = { byNameClub, byName, totalRows, codeCount, sampleRow, gw: data && data.gw };
+    if (codeCount > 0) {
+      globalThis.__faElCodeCache = { ts: now, count: codeCount, data: packed };
+    }
     return packed;
   } catch (e) {
     return globalThis.__faElCodeCache ? globalThis.__faElCodeCache.data : null;
@@ -165,14 +174,18 @@ function lookupPlayerPhotoCode(player, maps) {
 async function fetchPlayerCutoutUri(code, preferLarge = false) {
   const c = Number(code || 0);
   if (c <= 0) return null;
-  const primary = preferLarge
-    ? `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`
-    : `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`;
-  const secondary = preferLarge
-    ? `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`
-    : `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`;
-  let uri = await fetchImageDataUri(primary, 2400);
-  if (!uri) uri = await fetchImageDataUri(secondary, 2000);
+  const sz = preferLarge ? "250x250" : "110x140";
+  // Step 1: 2025/26+ Premier League CDN (premierleague25, no "p" prefix)
+  let uri = await fetchImageDataUri(
+    `https://resources.premierleague.com/premierleague25/photos/players/${sz}/${c}.png`,
+    2200
+  );
+  if (uri) return uri;
+  // Step 2: Legacy Premier League CDN (premierleague, "p" prefix)
+  uri = await fetchImageDataUri(
+    `https://resources.premierleague.com/premierleague/photos/players/${sz}/p${c}.png`,
+    2000
+  );
   return uri;
 }
 
@@ -405,6 +418,29 @@ export default async function handler(request) {
     const { searchParams } = new URL(request.url);
     const dParam = searchParams.get("d");
     const isDemo = searchParams.get("demo") === "1";
+    const isDebug = searchParams.get("debug") === "1";
+
+    if (isDebug) {
+      const maps = await getElementPhotoMaps(true);
+      const testCode = (maps && (maps.byName["haaland"] || maps.byName["raya"] || maps.byName["gabriel"])) || 223094;
+      const u25 = `https://resources.premierleague.com/premierleague25/photos/players/110x140/${testCode}.png`;
+      const uOld = `https://resources.premierleague.com/premierleague/photos/players/110x140/p${testCode}.png`;
+      const [r25, rOld] = await Promise.all([
+        fetch(u25, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0),
+        fetch(uOld, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0)
+      ]);
+      return new Response(JSON.stringify({
+        ok: true,
+        site_feed_url: `${SITE_URL}/data/_fpl_elements.json`,
+        feed_gw: maps ? maps.gw : null,
+        total_players_in_feed: maps ? maps.totalRows : 0,
+        players_with_photo_code: maps ? maps.codeCount : 0,
+        sample_row: maps ? maps.sampleRow : null,
+        test_code: testCode,
+        cdn_premierleague25_status: r25,
+        cdn_legacy_status: rOld
+      }, null, 2), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
 
     let model = null;
     if (dParam) {
@@ -444,7 +480,7 @@ export default async function handler(request) {
       ? "STAR OF GW"
       : "CAPTAIN";
 
-    const showPitchFaces = searchParams.get("faces") === "1";
+    const showPitchFaces = searchParams.get("faces") !== "0";
     const codeMaps = await getElementPhotoMaps();
     for (const c of model.cards) {
       c.photoCode = lookupPlayerPhotoCode(c, codeMaps);
