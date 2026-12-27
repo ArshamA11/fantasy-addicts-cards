@@ -1,16 +1,6 @@
 import { ImageResponse } from "@vercel/og";
 
-export const config = {
-  runtime: "edge"
-};
-
-const FPL_BASE = "https://fantasy.premierleague.com/api";
 const SITE_URL = "https://fantasy-addicts-app.arshama11.workers.dev";
-const FPL_HEADERS = {
-  "User-Agent": "FantasyAddictsBot/5.0",
-  "Accept": "application/json"
-};
-
 const CHIP_LABELS = {
   wildcard: "WILDCARD",
   freehit: "FREE HIT",
@@ -26,23 +16,20 @@ const CLUB_TC_MAP = {
   SUN: 56, TOT: 6, WBA: 35, WHU: 21, WOL: 39
 };
 
-function bytesToBase64(bytes) {
-  let binary = "";
-  const len = bytes.byteLength;
-  const chunk = 0x8000;
-  for (let i = 0; i < len; i += chunk) {
-    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
 function fromBase64Url(b64u) {
   let b64 = String(b64u || "").replace(/-/g, "+").replace(/_/g, "/");
   while (b64.length % 4 !== 0) b64 += "=";
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new TextDecoder("utf-8").decode(bytes);
+  return Buffer.from(b64, "base64").toString("utf-8");
+}
+
+function normName(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ß/g, "ss")
+    .replace(/ø/gi, "o")
+    .trim()
+    .toLowerCase();
 }
 
 function h(type, style, ...children) {
@@ -85,23 +72,52 @@ function fmtNum(n) {
   return x.toLocaleString("en-US");
 }
 
-async function fetchImageDataUri(url, timeoutMs = 2600) {
+function detectImageMime(buf) {
+  if (!buf || buf.length < 12) return null;
+  // PNG: 89 50 4E 47
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  // GIF: 47 49 46 38
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return "image/gif";
+  return null;
+}
+
+async function fetchImageDataUri(url, timeoutMs = 1900) {
   if (!url) return null;
+  if (!globalThis.__faImgCache) globalThis.__faImgCache = new Map();
+  const cache = globalThis.__faImgCache;
+  if (cache.has(url)) return cache.get(url);
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": "Mozilla/5.0" },
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "image/png,image/jpeg,*/*"
+      },
       signal: ctrl.signal
     });
-    if (!res.ok) return null;
-    const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    if (!["image/png", "image/jpeg", "image/jpg", "image/gif", "image/svg+xml"].includes(ctype)) {
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 403) cache.set(url, null);
       return null;
     }
     const ab = await res.arrayBuffer();
     if (!ab || ab.byteLength < 100 || ab.byteLength > 1500000) return null;
-    return `data:${ctype};base64,${bytesToBase64(new Uint8Array(ab))}`;
+    const buf = Buffer.from(ab);
+    const mime = detectImageMime(buf);
+    if (!mime) {
+      cache.set(url, null);
+      return null;
+    }
+    const uri = `data:${mime};base64,${buf.toString("base64")}`;
+    if (cache.size > 350) {
+      const firstKey = cache.keys().next().value;
+      cache.delete(firstKey);
+    }
+    cache.set(url, uri);
+    return uri;
   } catch (e) {
     return null;
   } finally {
@@ -115,11 +131,11 @@ async function getElementPhotoMaps(bypassCache = false) {
     return globalThis.__faElCodeCache.data;
   }
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 3500);
+  const timer = setTimeout(() => ctrl.abort(), 3000);
   try {
     const bucket = Math.floor(now / 60000);
     const res = await fetch(`${SITE_URL}/data/_fpl_elements.json?v=${bypassCache ? now : bucket}`, {
-      headers: { "User-Agent": "FantasyAddictsCard/5.0" },
+      headers: { "User-Agent": "FantasyAddictsCard/7.0" },
       signal: ctrl.signal
     });
     if (!res.ok) return globalThis.__faElCodeCache ? globalThis.__faElCodeCache.data : null;
@@ -168,16 +184,6 @@ async function getElementPhotoMaps(bypassCache = false) {
   }
 }
 
-function normName(s) {
-  return String(s || "")
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/ß/g, "ss")
-    .replace(/ø/gi, "o")
-    .trim()
-    .toLowerCase();
-}
-
 function lookupPlayerPhotoCode(player, maps) {
   if (!player) return 0;
   if (player.code > 0) return Number(player.code);
@@ -197,22 +203,16 @@ function lookupPlayerPhotoCode(player, maps) {
 async function fetchPlayerCutoutUri(code) {
   const c = Number(code || 0);
   if (c <= 0) return null;
-  // Step 1: Newest Premier League CDN (premierleague25 ONLY serves 250x250, NOT 110x140!)
+  // Step 1: Newest Premier League CDN (premierleague25 at 250x250)
   let uri = await fetchImageDataUri(
     `https://resources.premierleague.com/premierleague25/photos/players/250x250/${c}.png`,
-    2500
+    1900
   );
   if (uri) return uri;
-  // Step 2: Legacy Premier League CDN (250x250)
-  uri = await fetchImageDataUri(
-    `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`,
-    2000
-  );
-  if (uri) return uri;
-  // Step 3: Legacy Premier League CDN (110x140)
+  // Step 2: Legacy Premier League CDN (fast 110x140 fallback)
   return await fetchImageDataUri(
     `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`,
-    1800
+    1400
   );
 }
 
@@ -220,13 +220,12 @@ function makeFallbackJerseySvg(isGk) {
   const fill = isGk ? "#f59e0b" : "#1e3a5f";
   const stroke = isGk ? "#fde68a" : "#38bdf8";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><path d="M18 10l6-4h16l6 4 14 10-6 10-8-4v30H18V26l-8 4-6-10z" fill="${fill}" stroke="${stroke}" stroke-width="2.5"/></svg>`;
-  return `data:image/svg+xml;base64,${btoa(svg)}`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
 }
 
-function renderPlayerCard(p, shirtUri, isBench = false, rowCount = 4) {
+function renderPlayerCard(p, imgUri, isBench = false, rowCount = 4) {
   const cardW = isBench ? 156 : (rowCount >= 5 ? 130 : 148);
-  const shirtW = isBench ? 56 : (rowCount >= 5 ? 58 : 66);
-  const shirtH = isBench ? 56 : (rowCount >= 5 ? 58 : 66);
+  const picSize = isBench ? 56 : (rowCount >= 5 ? 58 : 66);
 
   const ptsBg = isBench
     ? (p.sub === -1 ? "#3b1720" : "#1e293b")
@@ -315,7 +314,7 @@ function renderPlayerCard(p, shirtUri, isBench = false, rowCount = 4) {
       gap: 2
     }, ...statBadges.slice(0, 2)) : null,
 
-    imgNode(shirtUri || makeFallbackJerseySvg(p.pos === 1), shirtW, shirtH, { marginBottom: 3 }),
+    imgNode(imgUri || makeFallbackJerseySvg(p.pos === 1), picSize, picSize, { marginBottom: 3 }),
 
     h("div", {
       fontSize: rowCount >= 5 ? 13 : 15,
@@ -387,15 +386,15 @@ function buildDemoModel() {
       { name: "Hall", pos: 2, club: "NEW", tc: 4, shownPts: 8, mins: 90, g: 0, a: 1, b: 2, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
       { name: "B.Fernandes", pos: 3, club: "MUN", tc: 1, shownPts: 10, mins: 90, g: 1, a: 0, b: 3, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
       { name: "Palmer", pos: 3, club: "CHE", tc: 8, shownPts: 7, mins: 90, g: 1, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
-      { name: "M.Salah", pos: 3, club: "LIV", tc: 14, shownPts: 12, mins: 90, g: 1, a: 1, b: 2, rc: 0, mult: 1, isCap: false, isVc: true, vcPromoted: false, isBench: false, sub: 0 },
+      { name: "Wirtz", pos: 3, club: "LIV", tc: 14, shownPts: 12, mins: 90, g: 1, a: 1, b: 2, rc: 0, mult: 1, isCap: false, isVc: true, vcPromoted: false, isBench: false, sub: 0 },
       { name: "Barnes", pos: 3, club: "NEW", tc: 4, shownPts: 5, mins: 78, g: 0, a: 1, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
-      { name: "Rogers", pos: 3, club: "AVL", tc: 7, shownPts: 0, mins: 0, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
+      { name: "Rogers", pos: 3, club: "CHE", tc: 8, shownPts: 0, mins: 0, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
       { name: "Haaland", pos: 4, club: "MCI", tc: 43, shownPts: 24, mins: 90, g: 2, a: 0, b: 3, rc: 0, mult: 3, isCap: true, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
-      { name: "Isak", pos: 4, club: "NEW", tc: 4, shownPts: 9, mins: 85, g: 1, a: 0, b: 1, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
+      { name: "João Pedro", pos: 4, club: "CHE", tc: 8, shownPts: 9, mins: 85, g: 1, a: 0, b: 1, rc: 0, mult: 1, isCap: false, isVc: false, vcPromoted: false, isBench: false, sub: 0 },
       { name: "Verbruggen", pos: 1, club: "BHA", tc: 36, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: 0 },
       { name: "Gabriel", pos: 2, club: "ARS", tc: 3, shownPts: 0, mins: 0, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: -1 },
-      { name: "Van Hecke", pos: 2, club: "BHA", tc: 36, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: 0 },
-      { name: "Joao Pedro", pos: 4, club: "BHA", tc: 36, shownPts: 2, mins: 65, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: 0 }
+      { name: "De Cuyper", pos: 2, club: "BHA", tc: 36, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: 0 },
+      { name: "Thiago", pos: 4, club: "BRE", tc: 94, shownPts: 2, mins: 65, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, vcPromoted: false, isBench: true, sub: 0 }
     ]
   };
 }
@@ -440,7 +439,8 @@ function buildModelFromPayload(rawObj) {
   };
 }
 
-export default async function handler(request) {
+export async function GET(request) {
+  const t0 = Date.now();
   try {
     const { searchParams } = new URL(request.url);
     const dParam = searchParams.get("d");
@@ -449,23 +449,19 @@ export default async function handler(request) {
 
     if (isDebug) {
       const maps = await getElementPhotoMaps(true);
-      const testCode = (maps && (maps.byName["haaland"] || maps.byName["raya"] || maps.byName["gabriel"])) || 223094;
+      const testCode = (maps && (maps.byName["wirtz"] || maps.byName["haaland"] || maps.byName["raya"])) || 223094;
       const u25 = `https://resources.premierleague.com/premierleague25/photos/players/250x250/${testCode}.png`;
-      const uOld = `https://resources.premierleague.com/premierleague/photos/players/250x250/p${testCode}.png`;
-      const [r25, rOld] = await Promise.all([
-        fetch(u25, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0),
-        fetch(uOld, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0)
-      ]);
+      const uri25 = await fetchImageDataUri(u25, 2500);
       return new Response(JSON.stringify({
         ok: true,
-        site_feed_url: `${SITE_URL}/data/_fpl_elements.json`,
+        runtime: "nodejs-1024mb",
+        elapsed_ms: Date.now() - t0,
         feed_gw: maps ? maps.gw : null,
         total_players_in_feed: maps ? maps.totalRows : 0,
         players_with_photo_code: maps ? maps.codeCount : 0,
-        sample_row: maps ? maps.sampleRow : null,
         test_code: testCode,
-        cdn_premierleague25_status: r25,
-        cdn_legacy_status: rOld
+        premierleague25_250x250_ok: Boolean(uri25),
+        cache_entries: globalThis.__faImgCache ? globalThis.__faImgCache.size : 0
       }, null, 2), { status: 200, headers: { "Content-Type": "application/json" } });
     }
 
@@ -478,8 +474,9 @@ export default async function handler(request) {
       return new Response(
         JSON.stringify({
           ok: true,
-          service: "Fantasy Addicts FPL Card Generator v3 (Slim Mobile HD 760x1260 + Auto-Subs)",
-          test_demo: "/api/team-card?demo=1"
+          service: "Fantasy Addicts FPL Card Generator v7 (Node.js 1024MB • Newest PL Cutout Photos)",
+          test_demo: "/api/team-card?demo=1",
+          debug: "/api/team-card?debug=1"
         }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
@@ -507,43 +504,44 @@ export default async function handler(request) {
       ? "STAR OF GW"
       : "CAPTAIN";
 
-    const showPitchFaces = searchParams.get("faces") !== "0";
     const codeMaps = await getElementPhotoMaps();
     for (const c of model.cards) {
       c.photoCode = lookupPlayerPhotoCode(c, codeMaps);
     }
     const resolvedHeroCode = model.heroCode > 0 ? model.heroCode : (heroPlayer ? (heroPlayer.photoCode || 0) : 0);
 
-    const shirtKeySet = new Set();
+    // Phase 1: Fetch ONLY unique player cutout photos in parallel (no duplicate hero fetch, no wasted shirt fetches!)
+    const uniqueCodes = new Set();
     for (const c of model.cards) {
-      if (c.tc > 0) shirtKeySet.add(`${c.tc}_${c.pos === 1 ? 1 : 0}`);
+      if (c.photoCode > 0) uniqueCodes.add(c.photoCode);
     }
-    const shirtMap = {};
-    const faceMap = {};
-    const tasks = Array.from(shirtKeySet).map(async (k) => {
-      const [tc, isGk] = k.split("_");
-      shirtMap[k] = await fetchImageDataUri(`${SITE_URL}/assets/shirts/shirt_${tc}${isGk === "1" ? "_1" : ""}.png`, 2400);
-    });
+    if (resolvedHeroCode > 0) uniqueCodes.add(resolvedHeroCode);
 
-    let heroPhotoUri = null;
-    if (resolvedHeroCode > 0) {
-      tasks.push((async () => {
-        heroPhotoUri = await fetchPlayerCutoutUri(resolvedHeroCode);
-      })());
-    }
-    if (showPitchFaces) {
-      const faceCodes = new Set(model.cards.map(c => c.photoCode).filter(x => x > 0));
-      for (const fc of faceCodes) {
-        tasks.push((async () => {
-          faceMap[fc] = await fetchPlayerCutoutUri(fc);
-        })());
+    const faceMap = {};
+    await Promise.all(Array.from(uniqueCodes).map(async (fc) => {
+      faceMap[fc] = await fetchPlayerCutoutUri(fc);
+    }));
+
+    // Phase 2: ONLY fetch fallback club shirts for the rare players whose face photo returned null
+    const missingShirtKeys = new Set();
+    for (const c of model.cards) {
+      if (!(c.photoCode > 0 && faceMap[c.photoCode]) && c.tc > 0) {
+        missingShirtKeys.add(`${c.tc}_${c.pos === 1 ? 1 : 0}`);
       }
     }
-    await Promise.all(tasks);
+    const shirtMap = {};
+    if (missingShirtKeys.size > 0) {
+      await Promise.all(Array.from(missingShirtKeys).map(async (k) => {
+        const [tc, isGk] = k.split("_");
+        shirtMap[k] = await fetchImageDataUri(`${SITE_URL}/assets/shirts/shirt_${tc}${isGk === "1" ? "_1" : ""}.png`, 1600);
+      }));
+    }
 
-    const getShirt = (c) => (showPitchFaces && c.photoCode > 0 && faceMap[c.photoCode])
+    const heroPhotoUri = (resolvedHeroCode > 0 && faceMap[resolvedHeroCode]) ? faceMap[resolvedHeroCode] : null;
+    const getPlayerPic = (c) => (c.photoCode > 0 && faceMap[c.photoCode])
       ? faceMap[c.photoCode]
       : (shirtMap[`${c.tc}_${c.pos === 1 ? 1 : 0}`] || null);
+
     const formationRows = [1, 2, 3, 4].filter(p => startersByPos[p].length > 0);
     const chipName = CHIP_LABELS[model.chipCode] || "";
     const isBB = model.chipCode === "bboost";
@@ -622,9 +620,9 @@ export default async function handler(request) {
             }, `${heroPlayer.shownPts} pts`),
 
             imgNode(
-              heroPhotoUri || getShirt(heroPlayer) || makeFallbackJerseySvg(heroPlayer.pos === 1),
-              heroPhotoUri ? 80 : 62,
-              heroPhotoUri ? 80 : 72,
+              heroPhotoUri || getPlayerPic(heroPlayer) || makeFallbackJerseySvg(heroPlayer.pos === 1),
+              82,
+              82,
               { marginTop: 14 }
             ),
 
@@ -721,7 +719,7 @@ export default async function handler(request) {
             alignItems: "center",
             gap: cnt >= 5 ? 10 : (cnt === 4 ? 14 : 22)
           },
-            ...startersByPos[posId].map(pl => renderPlayerCard(pl, getShirt(pl), false, cnt))
+            ...startersByPos[posId].map(pl => renderPlayerCard(pl, getPlayerPic(pl), false, cnt))
           );
         })
       ),
@@ -751,7 +749,7 @@ export default async function handler(request) {
           alignItems: "center",
           gap: 10
         },
-          ...benchList.map(pl => renderPlayerCard(pl, getShirt(pl), true, 4))
+          ...benchList.map(pl => renderPlayerCard(pl, getPlayerPic(pl), true, 4))
         )
       )
     );
@@ -763,6 +761,7 @@ export default async function handler(request) {
       status: 200,
       headers: {
         "Content-Type": "image/png",
+        "Content-Length": String(pngBytes.byteLength),
         "Cache-Control": "public, max-age=60, s-maxage=60"
       }
     });
