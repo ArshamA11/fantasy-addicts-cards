@@ -60,7 +60,7 @@ function cleanTxt(s, maxLen = 24) {
     .replace(/\s+/g, " ")
     .trim();
   if (!out) return "-";
-  return out.length > maxLen ? out.slice(0, maxLen - 1) + "…" : out;
+  return out.length > maxLen ? out.slice(0, maxLen - 1) + "..." : out;
 }
 
 function fmtNum(n) {
@@ -93,8 +93,11 @@ async function fetchImageDataUri(url, timeoutMs = 2800) {
       signal: ctrl.signal
     });
     if (!res.ok) return null;
-    const ctype = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
-    if (!ctype.startsWith("image/")) return null;
+    const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    // Satori only reliably supports PNG, JPEG, GIF, SVG
+    if (!["image/png", "image/jpeg", "image/jpg", "image/gif", "image/svg+xml"].includes(ctype)) {
+      return null;
+    }
     const ab = await res.arrayBuffer();
     if (!ab || ab.byteLength < 100 || ab.byteLength > 1500000) return null;
     const b64 = bytesToBase64(new Uint8Array(ab));
@@ -151,19 +154,19 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
 
   const statBadges = [];
   if (p.g > 0) statBadges.push(h("div", {
-    fontSize: 11, fontWeight: 800, color: "#041017", backgroundColor: "#4ade80",
+    fontSize: 11, fontWeight: 700, color: "#041017", backgroundColor: "#4ade80",
     padding: "1px 5px", borderRadius: 4
   }, `G${p.g > 1 ? p.g : ""}`));
   if (p.a > 0) statBadges.push(h("div", {
-    fontSize: 11, fontWeight: 800, color: "#041017", backgroundColor: "#38bdf8",
+    fontSize: 11, fontWeight: 700, color: "#041017", backgroundColor: "#38bdf8",
     padding: "1px 5px", borderRadius: 4
   }, `A${p.a > 1 ? p.a : ""}`));
   if (p.b > 0) statBadges.push(h("div", {
-    fontSize: 11, fontWeight: 800, color: "#120d02", backgroundColor: "#facc15",
+    fontSize: 11, fontWeight: 700, color: "#120d02", backgroundColor: "#facc15",
     padding: "1px 5px", borderRadius: 4
   }, `+${p.b}B`));
   if (p.rc > 0) statBadges.push(h("div", {
-    fontSize: 11, fontWeight: 800, color: "#fff", backgroundColor: "#ef4444",
+    fontSize: 11, fontWeight: 700, color: "#fff", backgroundColor: "#ef4444",
     padding: "1px 5px", borderRadius: 4
   }, "RC"));
 
@@ -177,8 +180,7 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
     backgroundColor: isBench ? "rgba(10, 18, 29, 0.94)" : "rgba(6, 15, 24, 0.90)",
     border: `2px solid ${borderCol}`,
     borderRadius: 14,
-    padding: "10px 8px 8px",
-    boxShadow: "0 8px 20px rgba(0, 0, 0, 0.45)"
+    padding: "10px 8px 8px"
   },
     capLabel ? h("div", {
       position: "absolute",
@@ -190,7 +192,7 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
       backgroundColor: p.isCap ? "#facc15" : "#cbd5e1",
       color: "#090d16",
       fontSize: 13,
-      fontWeight: 800,
+      fontWeight: 700,
       alignItems: "center",
       justifyContent: "center",
       border: "2px solid #060b11"
@@ -208,12 +210,9 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
 
     h("div", {
       fontSize: isBench ? 14 : 15,
-      fontWeight: 800,
+      fontWeight: 700,
       color: "#ffffff",
-      textAlign: "center",
-      maxWidth: "100%",
-      overflow: "hidden",
-      whiteSpace: "nowrap"
+      textAlign: "center"
     }, cleanTxt(p.name, 13)),
 
     h("div", {
@@ -222,7 +221,7 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
       color: "#94a3b8",
       marginTop: 1,
       marginBottom: 6
-    }, `${p.club || "PL"}${p.mins === 0 ? " • YET" : ` • ${p.mins}'`}`),
+    }, `${p.club || "PL"}${p.mins === 0 ? " - YET" : ` - ${p.mins}'`}`),
 
     h("div", {
       width: "100%",
@@ -233,7 +232,7 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
       borderRadius: 8,
       padding: "4px 0",
       fontSize: isBench ? 16 : 18,
-      fontWeight: 800
+      fontWeight: 700
     }, `${p.shownPts}`)
   );
 }
@@ -402,7 +401,8 @@ export default async function handler(request) {
       width: 1080,
       height: 1340,
       flexDirection: "column",
-      background: "linear-gradient(160deg, #060e1a 0%, #0a1829 45%, #06121c 100%)",
+      backgroundColor: "#060e1a",
+      backgroundImage: "linear-gradient(160deg, #060e1a 0%, #0a1829 45%, #06121c 100%)",
       color: "#f8fafc",
       padding: "26px 30px 22px"
     },
@@ -411,7 +411,8 @@ export default async function handler(request) {
         height: 220,
         justifyContent: "space-between",
         alignItems: "center",
-        background: "linear-gradient(135deg, rgba(16, 33, 54, 0.96), rgba(8, 17, 30, 0.98))",
+        backgroundColor: "#0c1c30",
+        backgroundImage: "linear-gradient(135deg, rgba(16, 33, 54, 0.96), rgba(8, 17, 30, 0.98))",
         border: "2px solid rgba(0, 229, 255, 0.38)",
         borderRadius: 22,
         padding: "18px 24px",
@@ -428,22 +429,22 @@ export default async function handler(request) {
           h("div", { flexDirection: "column" },
             h("div", { alignItems: "center", gap: 10, marginBottom: 6 },
               h("div", {
-                fontSize: 13, fontWeight: 800, letterSpacing: 1,
+                fontSize: 13, fontWeight: 700, letterSpacing: 1,
                 color: isFinal ? "#041017" : "#25e4a7",
                 backgroundColor: isFinal ? "#facc15" : "rgba(37, 228, 167, 0.16)",
                 border: isFinal ? "1px solid #facc15" : "1px solid rgba(37, 228, 167, 0.45)",
                 borderRadius: 999, padding: "4px 12px"
-              }, `GW ${gw} • ${isFinal ? "FINAL" : "LIVE"}`),
+              }, `GW ${gw} - ${isFinal ? "FINAL" : "LIVE"}`),
 
               chipName ? h("div", {
-                fontSize: 13, fontWeight: 800, color: "#120d02",
+                fontSize: 13, fontWeight: 700, color: "#120d02",
                 backgroundColor: "#f59e0b", borderRadius: 999, padding: "4px 12px"
               }, chipName) : null,
 
               h("div", { fontSize: 13, fontWeight: 700, color: "#64748b" }, `ID ${fid}`)
             ),
 
-            h("div", { fontSize: 34, fontWeight: 800, color: "#ffffff", lineHeight: 1.08 }, teamName),
+            h("div", { fontSize: 34, fontWeight: 700, color: "#ffffff", lineHeight: 1.08 }, teamName),
             h("div", { fontSize: 16, fontWeight: 500, color: "#94a3b8", marginTop: 3 }, mgrName)
           ),
 
@@ -454,8 +455,8 @@ export default async function handler(request) {
               border: "1.5px solid rgba(0, 229, 255, 0.45)",
               borderRadius: 14, padding: "8px 18px", minWidth: 165
             },
-              h("div", { fontSize: 11, fontWeight: 800, color: "#7dd3fc", letterSpacing: 0.8 }, hits > 0 ? `GW SCORE (-${hits})` : "GW SCORE"),
-              h("div", { fontSize: 30, fontWeight: 800, color: "#00e5ff", lineHeight: 1.1 }, `${netGw}`)
+              h("div", { fontSize: 11, fontWeight: 700, color: "#7dd3fc", letterSpacing: 0.8 }, hits > 0 ? `GW SCORE (-${hits})` : "GW SCORE"),
+              h("div", { fontSize: 30, fontWeight: 700, color: "#00e5ff", lineHeight: 1.1 }, `${netGw}`)
             ),
 
             h("div", {
@@ -464,8 +465,8 @@ export default async function handler(request) {
               border: "1.5px solid rgba(255, 255, 255, 0.12)",
               borderRadius: 14, padding: "8px 18px", minWidth: 175
             },
-              h("div", { fontSize: 11, fontWeight: 800, color: "#94a3b8", letterSpacing: 0.8 }, "OVERALL PTS"),
-              h("div", { fontSize: 28, fontWeight: 800, color: "#ffffff", lineHeight: 1.1 }, fmtNum(overallPts))
+              h("div", { fontSize: 11, fontWeight: 700, color: "#94a3b8", letterSpacing: 0.8 }, "OVERALL PTS"),
+              h("div", { fontSize: 28, fontWeight: 700, color: "#ffffff", lineHeight: 1.1 }, fmtNum(overallPts))
             ),
 
             h("div", {
@@ -474,8 +475,8 @@ export default async function handler(request) {
               border: "1.5px solid rgba(250, 204, 21, 0.35)",
               borderRadius: 14, padding: "8px 18px", minWidth: 215
             },
-              h("div", { fontSize: 11, fontWeight: 800, color: "#fde047", letterSpacing: 0.8 }, "OVERALL RANK"),
-              h("div", { fontSize: 28, fontWeight: 800, color: "#facc15", lineHeight: 1.1 }, `#${fmtNum(overallRank)}`)
+              h("div", { fontSize: 11, fontWeight: 700, color: "#fde047", letterSpacing: 0.8 }, "OVERALL RANK"),
+              h("div", { fontSize: 28, fontWeight: 700, color: "#facc15", lineHeight: 1.1 }, `#${fmtNum(overallRank)}`)
             )
           )
         ),
@@ -486,7 +487,8 @@ export default async function handler(request) {
           justifyContent: "flex-end",
           width: 220,
           height: 192,
-          background: "linear-gradient(180deg, rgba(0, 229, 255, 0.14) 0%, rgba(6, 15, 24, 0.92) 100%)",
+          backgroundColor: "#0a1c2e",
+          backgroundImage: "linear-gradient(180deg, rgba(0, 229, 255, 0.14) 0%, rgba(6, 15, 24, 0.92) 100%)",
           border: "1.5px solid rgba(250, 204, 21, 0.55)",
           borderRadius: 18,
           padding: "8px 10px 8px",
@@ -495,13 +497,13 @@ export default async function handler(request) {
         },
           h("div", {
             position: "absolute", top: 7, left: 8,
-            fontSize: 10, fontWeight: 800, color: "#120d02",
+            fontSize: 10, fontWeight: 700, color: "#120d02",
             backgroundColor: "#facc15", borderRadius: 6, padding: "2px 7px"
           }, heroLabel),
 
           h("div", {
             position: "absolute", top: 7, right: 8,
-            fontSize: 13, fontWeight: 800, color: "#25e4a7",
+            fontSize: 13, fontWeight: 700, color: "#25e4a7",
             backgroundColor: "rgba(6, 14, 22, 0.88)", borderRadius: 6, padding: "2px 7px"
           }, `${heroPlayer.shownPts} pts`),
 
@@ -519,7 +521,7 @@ export default async function handler(request) {
             borderRadius: 8,
             padding: "4px 6px",
             fontSize: 14,
-            fontWeight: 800,
+            fontWeight: 700,
             color: "#ffffff",
             marginTop: 2
           }, `${cleanTxt(heroPlayer.name, 13)} (${heroPlayer.club || "PL"})`)
@@ -532,7 +534,8 @@ export default async function handler(request) {
         flexDirection: "column",
         justifyContent: "space-evenly",
         alignItems: "center",
-        background: "linear-gradient(180deg, #0b4a34 0%, #0e5c41 25%, #0b4a34 50%, #0e5c41 75%, #0a422f 100%)",
+        backgroundColor: "#0b4a34",
+        backgroundImage: "linear-gradient(180deg, #0b4a34 0%, #0e5c41 25%, #0b4a34 50%, #0e5c41 75%, #0a422f 100%)",
         border: "2px solid rgba(52, 211, 153, 0.42)",
         borderRadius: 22,
         padding: "16px 14px",
@@ -589,10 +592,10 @@ export default async function handler(request) {
           alignItems: "center",
           marginBottom: 10
         },
-          h("div", { fontSize: 13, fontWeight: 800, letterSpacing: 1.2, color: isBB ? "#facc15" : "#94a3b8" },
+          h("div", { fontSize: 13, fontWeight: 700, letterSpacing: 1.2, color: isBB ? "#facc15" : "#94a3b8" },
             isBB ? `BENCH BOOST ACTIVE (+${benchSum} PTS)` : `SUBSTITUTES (${benchSum} PTS)`
           ),
-          h("div", { fontSize: 13, fontWeight: 800, color: "#00e5ff", letterSpacing: 0.8 }, "FANTASY ADDICTS • @FantasyAddicts")
+          h("div", { fontSize: 13, fontWeight: 700, color: "#00e5ff", letterSpacing: 0.8 }, "FANTASY ADDICTS - @FantasyAddicts")
         ),
         h("div", {
           width: "100%",
@@ -605,16 +608,22 @@ export default async function handler(request) {
       )
     );
 
-    const imgRes = new ImageResponse(cardTree, {
-      width: 1080,
-      height: 1340
-    });
+    const imgRes = new ImageResponse(cardTree, { width: 1080, height: 1340 });
+    const pngBytes = await imgRes.arrayBuffer();
 
-    imgRes.headers.set("Cache-Control", "public, max-age=30, s-maxage=30");
-    return imgRes;
+    return new Response(pngBytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "image/png",
+        "Cache-Control": "public, max-age=30, s-maxage=30"
+      }
+    });
   } catch (err) {
     return new Response(
-      JSON.stringify({ error: err && err.message ? err.message : String(err), stack: err && err.stack ? String(err.stack).split("\n").slice(0, 4) : [] }),
+      JSON.stringify({
+        error: err && err.message ? err.message : String(err),
+        stack: err && err.stack ? String(err.stack).split("\n").slice(0, 5) : []
+      }),
       { status: 500, headers: { "Content-Type": "application/json" } }
     );
   }
