@@ -7,7 +7,7 @@ export const config = {
 const FPL_BASE = "https://fantasy.premierleague.com/api";
 const SITE_URL = "https://fantasy-addicts-app.arshama11.workers.dev";
 const FPL_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+  "User-Agent": "FantasyAddictsBot/5.0",
   "Accept": "application/json"
 };
 
@@ -19,6 +19,14 @@ const CHIP_LABELS = {
   manager: "ASSISTANT MGR"
 };
 
+// Club short_name -> official FPL team_code (for HD shirts from SITE_URL/assets/shirts/)
+const CLUB_TC_MAP = {
+  ARS: 3, AVL: 7, BOU: 91, BRE: 94, BHA: 36, BUR: 90, CHE: 8, COV: 9,
+  CRY: 31, EVE: 11, FUL: 54, HUL: 88, IPS: 40, LEE: 2, LEI: 13, LIV: 14,
+  LUT: 102, MCI: 43, MID: 25, MUN: 1, NEW: 4, NFO: 17, SHU: 49, SOU: 20,
+  SUN: 56, TOT: 6, WBA: 35, WHU: 21, WOL: 39
+};
+
 function bytesToBase64(bytes) {
   let binary = "";
   const len = bytes.byteLength;
@@ -27,6 +35,15 @@ function bytesToBase64(bytes) {
     binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+function fromBase64Url(b64u) {
+  let b64 = String(b64u || "").replace(/-/g, "+").replace(/_/g, "/");
+  while (b64.length % 4 !== 0) b64 += "=";
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder("utf-8").decode(bytes);
 }
 
 function h(type, style, ...children) {
@@ -69,71 +86,42 @@ function fmtNum(n) {
   return x.toLocaleString("en-US");
 }
 
-async function fetchJson(url, timeoutMs = 7000) {
+async function fetchJsonWithStatus(url, timeoutMs = 6000) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, { headers: FPL_HEADERS, signal: ctrl.signal });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    return { ok: true, status: res.status, data: await res.json() };
   } catch (e) {
-    return null;
+    return { ok: false, status: 0, data: null, err: String(e && e.message || e) };
   } finally {
     clearTimeout(timer);
   }
 }
 
-async function fetchImageDataUri(url, timeoutMs = 2800) {
+async function fetchImageDataUri(url, timeoutMs = 2600) {
   if (!url) return null;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": FPL_HEADERS["User-Agent"] },
+      headers: { "User-Agent": "Mozilla/5.0" },
       signal: ctrl.signal
     });
     if (!res.ok) return null;
     const ctype = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
-    // Satori only reliably supports PNG, JPEG, GIF, SVG
     if (!["image/png", "image/jpeg", "image/jpg", "image/gif", "image/svg+xml"].includes(ctype)) {
       return null;
     }
     const ab = await res.arrayBuffer();
     if (!ab || ab.byteLength < 100 || ab.byteLength > 1500000) return null;
-    const b64 = bytesToBase64(new Uint8Array(ab));
-    return `data:${ctype};base64,${b64}`;
+    return `data:${ctype};base64,${bytesToBase64(new Uint8Array(ab))}`;
   } catch (e) {
     return null;
   } finally {
     clearTimeout(timer);
   }
-}
-
-async function getBootstrap() {
-  const boot = await fetchJson(`${FPL_BASE}/bootstrap-static/`, 8000);
-  if (!boot || !Array.isArray(boot.elements) || !Array.isArray(boot.teams)) return null;
-  const teamById = {};
-  for (const t of boot.teams) {
-    teamById[t.id] = { short: t.short_name || "", code: t.code || 0, name: t.name || "" };
-  }
-  const elById = {};
-  for (const el of boot.elements) {
-    const ti = teamById[el.team] || { short: "", code: 0 };
-    elById[el.id] = {
-      n: el.web_name || `#${el.id}`,
-      p: Number(el.element_type || 3),
-      t: ti.short,
-      tc: Number(el.team_code || ti.code || 0),
-      code: Number(el.code || 0)
-    };
-  }
-  const eventsById = {};
-  let currentGw = 1;
-  for (const ev of (boot.events || [])) {
-    eventsById[ev.id] = { finished: Boolean(ev.finished), data_checked: Boolean(ev.data_checked) };
-    if (ev.is_current) currentGw = Number(ev.id);
-  }
-  return { elById, teamById, eventsById, currentGw };
 }
 
 function makeFallbackJerseySvg(isGk) {
@@ -237,165 +225,252 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
   );
 }
 
+function parseCompactFlags(flagStr) {
+  const parts = String(flagStr || "").split(",").filter(Boolean);
+  let isCap = false, isVc = false, isBench = false, mult = 1, g = 0, a = 0, b = 0, rc = 0;
+  for (const tok of parts) {
+    if (tok === "3C") { isCap = true; mult = 3; }
+    else if (tok === "C") { isCap = true; mult = 2; }
+    else if (tok === "V") { isVc = true; }
+    else if (tok === "B") { isBench = true; mult = 0; }
+    else if (tok === "RC") { rc = 1; }
+    else if (tok.startsWith("G")) { g = Number(tok.slice(1)) || 1; }
+    else if (tok.startsWith("A")) { a = Number(tok.slice(1)) || 1; }
+    else if (tok.startsWith("B") && tok.length > 1) { b = Number(tok.slice(1)) || 1; }
+  }
+  return { isCap, isVc, isBench, mult, g, a, b, rc };
+}
+
+function buildDemoModel() {
+  return {
+    teamName: "Arsham FC",
+    mgrName: "Arsham Abedini",
+    fid: "9173",
+    gw: 18,
+    isFinal: false,
+    netGw: 74,
+    hits: 0,
+    overallPts: 1142,
+    overallRank: 48210,
+    chipCode: "3xc",
+    benchSum: 12,
+    heroCode: 223094,
+    cards: [
+      { name: "Raya", pos: 1, club: "ARS", tc: 3, shownPts: 6, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Gabriel", pos: 2, club: "ARS", tc: 3, shownPts: 6, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Gvardiol", pos: 2, club: "MCI", tc: 43, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Hall", pos: 2, club: "NEW", tc: 4, shownPts: 8, mins: 90, g: 0, a: 1, b: 2, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "B.Fernandes", pos: 3, club: "MUN", tc: 1, shownPts: 10, mins: 90, g: 1, a: 0, b: 3, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Palmer", pos: 3, club: "CHE", tc: 8, shownPts: 7, mins: 90, g: 1, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "M.Salah", pos: 3, club: "LIV", tc: 14, shownPts: 12, mins: 90, g: 1, a: 1, b: 2, rc: 0, mult: 1, isCap: false, isVc: true, isBench: false },
+      { name: "Barnes", pos: 3, club: "NEW", tc: 4, shownPts: 5, mins: 78, g: 0, a: 1, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Rogers", pos: 3, club: "AVL", tc: 7, shownPts: 0, mins: 0, g: 0, a: 0, b: 0, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Haaland", pos: 4, club: "MCI", tc: 43, shownPts: 24, mins: 90, g: 2, a: 0, b: 3, rc: 0, mult: 3, isCap: true, isVc: false, isBench: false },
+      { name: "Isak", pos: 4, club: "NEW", tc: 4, shownPts: 9, mins: 85, g: 1, a: 0, b: 1, rc: 0, mult: 1, isCap: false, isVc: false, isBench: false },
+      { name: "Verbruggen", pos: 1, club: "BHA", tc: 36, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, isBench: true },
+      { name: "Aina", pos: 2, club: "NFO", tc: 17, shownPts: 6, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, isBench: true },
+      { name: "Van Hecke", pos: 2, club: "BHA", tc: 36, shownPts: 2, mins: 90, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, isBench: true },
+      { name: "Joao Pedro", pos: 4, club: "BHA", tc: 36, shownPts: 2, mins: 65, g: 0, a: 0, b: 0, rc: 0, mult: 0, isCap: false, isVc: false, isBench: true }
+    ]
+  };
+}
+
+function buildModelFromPayload(rawObj) {
+  const cards = (Array.isArray(rawObj.p) ? rawObj.p : []).map((row) => {
+    const club = String(row[2] || "").toUpperCase();
+    const fl = parseCompactFlags(row[5] || "");
+    return {
+      name: String(row[0] || "Player"),
+      pos: Number(row[1] || 3),
+      club,
+      tc: CLUB_TC_MAP[club] || 0,
+      shownPts: Number(row[3] || 0),
+      mins: Number(row[4] || 0),
+      g: fl.g,
+      a: fl.a,
+      b: fl.b,
+      rc: fl.rc,
+      mult: fl.mult,
+      isCap: fl.isCap,
+      isVc: fl.isVc,
+      isBench: fl.isBench
+    };
+  });
+  return {
+    teamName: cleanTxt(rawObj.t || `Team #${rawObj.id || ""}`, 24),
+    mgrName: cleanTxt(rawObj.m || "", 26),
+    fid: String(rawObj.id || ""),
+    gw: Number(rawObj.gw || 1),
+    isFinal: String(rawObj.st || "").toUpperCase() === "F",
+    netGw: Number(rawObj.sc || 0),
+    hits: Number(rawObj.h || 0),
+    overallPts: Number(rawObj.op || 0),
+    overallRank: Number(rawObj.or || 0),
+    chipCode: String(rawObj.c || "").toLowerCase(),
+    benchSum: Number(rawObj.bs || 0),
+    heroCode: Number(rawObj.hc || 0),
+    cards
+  };
+}
+
 export default async function handler(request) {
   try {
     const { searchParams } = new URL(request.url);
+    const dParam = searchParams.get("d");
+    const isDemo = searchParams.get("demo") === "1";
     const fid = String(searchParams.get("id") || "").replace(/\D+/g, "");
-    if (!fid) {
+
+    let model = null;
+
+    if (dParam) {
+      // MODE 1 (PRIMARY — USED BY TELEBOTHOST): Pure data payload -> ZERO FPL API calls, ZERO 403 blocks!
+      const decoded = fromBase64Url(dParam);
+      const parsed = JSON.parse(decoded);
+      model = buildModelFromPayload(parsed);
+    } else if (isDemo) {
+      // MODE 2: Instant Demo Card test (no FPL API needed!)
+      model = buildDemoModel();
+    } else if (fid) {
+      // MODE 3: Direct browser test by ?id=ENTRY_ID (may be blocked if FPL blocks Vercel IP)
+      const [entryRes, feedRes] = await Promise.all([
+        fetchJsonWithStatus(`${FPL_BASE}/entry/${fid}/`, 6000),
+        fetchJsonWithStatus(`${SITE_URL}/data/_fpl_elements.json`, 5000)
+      ]);
+      if (!entryRes.ok || !entryRes.data) {
+        return new Response(
+          JSON.stringify({
+            error: "FPL API blocked or rejected Vercel IP",
+            fpl_http_status: entryRes.status,
+            hint: "Use ?demo=1 to verify card rendering, or call from TeleBotHost which sends ?d= payload directly (bypasses FPL IP block!)."
+          }),
+          { status: 502, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      const entry = entryRes.data;
+      const gw = Number(searchParams.get("gw") || entry.current_event || 1);
+      const [picksRes, liveRes] = await Promise.all([
+        fetchJsonWithStatus(`${FPL_BASE}/entry/${fid}/event/${gw}/picks/`, 6000),
+        fetchJsonWithStatus(`${FPL_BASE}/event/${gw}/live/`, 6000)
+      ]);
+      if (!picksRes.ok || !picksRes.data || !Array.isArray(picksRes.data.picks)) {
+        return new Response(JSON.stringify({ error: "Picks unavailable", picks_status: picksRes.status }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      const elMap = (feedRes.ok && feedRes.data && feedRes.data.el) ? feedRes.data.el : {};
+      const liveMap = {};
+      if (liveRes.ok && liveRes.data && Array.isArray(liveRes.data.elements)) {
+        for (const el of liveRes.data.elements) liveMap[el.id] = el.stats || {};
+      }
+      let liveSum = 0, benchSum = 0;
+      const cards = picksRes.data.picks.slice().sort((a, b) => a.position - b.position).map((pk) => {
+        const meta = elMap[String(pk.element)] || null;
+        const st = liveMap[pk.element] || {};
+        const club = meta ? String(meta[2] || "").toUpperCase() : "";
+        const pts = Number(st.total_points || (meta ? meta[3] : 0) || 0);
+        const mins = Number(st.minutes || (meta ? meta[4] : 0) || 0);
+        const mult = Number(pk.multiplier || 0);
+        const isBench = Number(pk.position) > 11;
+        if (mult > 0) liveSum += pts * mult;
+        if (isBench) benchSum += pts;
+        return {
+          name: meta ? meta[0] : `#${pk.element}`,
+          pos: meta ? Number(meta[1]) : (pk.position === 1 || pk.position === 12 ? 1 : 3),
+          club,
+          tc: CLUB_TC_MAP[club] || 0,
+          shownPts: isBench ? pts : (mult > 0 ? pts * mult : pts),
+          mins,
+          g: Number(st.goals_scored || 0),
+          a: Number(st.assists || 0),
+          b: Number(st.bonus || 0),
+          rc: Number(st.red_cards || 0),
+          mult,
+          isCap: Boolean(pk.is_captain),
+          isVc: Boolean(pk.is_vice_captain),
+          isBench
+        };
+      });
+      const eh = picksRes.data.entry_history || {};
+      const hits = Number(eh.event_transfers_cost || 0);
+      const offRaw = Number(eh.points || 0);
+      const usedRaw = liveSum > 0 ? Math.max(offRaw, liveSum) : offRaw;
+      model = {
+        teamName: cleanTxt(entry.name || `Team #${fid}`, 24),
+        mgrName: cleanTxt(`${entry.player_first_name || ""} ${entry.player_last_name || ""}`.trim(), 26),
+        fid,
+        gw,
+        isFinal: String((feedRes.data && feedRes.data.status) || "").toUpperCase() === "FINAL",
+        netGw: usedRaw - hits,
+        hits,
+        overallPts: Number(eh.total_points || entry.summary_overall_points || 0) + Math.max(0, usedRaw - offRaw),
+        overallRank: Number(eh.overall_rank || entry.summary_overall_rank || 0),
+        chipCode: String(picksRes.data.active_chip || "").toLowerCase(),
+        benchSum,
+        heroCode: 0,
+        cards
+      };
+    } else {
       return new Response(
-        JSON.stringify({ ok: true, service: "Fantasy Addicts FPL Card Generator", usage: "/api/team-card?id=ENTRY_ID" }),
+        JSON.stringify({
+          ok: true,
+          service: "Fantasy Addicts FPL Card Generator v2",
+          test_demo: "/api/team-card?demo=1",
+          bot_mode: "/api/team-card?d=BASE64URL_PAYLOAD"
+        }),
         { status: 200, headers: { "Content-Type": "application/json" } }
       );
     }
 
-    const [boot, entry] = await Promise.all([
-      getBootstrap(),
-      fetchJson(`${FPL_BASE}/entry/${fid}/`, 7000)
-    ]);
-
-    if (!entry) {
-      return new Response(JSON.stringify({ error: "Entry not found on FPL API" }), {
-        status: 404,
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-
-    const gwParam = Number(searchParams.get("gw") || 0);
-    const gw = gwParam > 0 ? gwParam : Number(entry.current_event || (boot && boot.currentGw) || 1);
-
-    const [picksObj, liveObj] = await Promise.all([
-      fetchJson(`${FPL_BASE}/entry/${fid}/event/${gw}/picks/`, 7000),
-      fetchJson(`${FPL_BASE}/event/${gw}/live/`, 7000)
-    ]);
-
-    if (!picksObj || !Array.isArray(picksObj.picks) || picksObj.picks.length === 0) {
-      return new Response(JSON.stringify({ error: "Squad picks unavailable for this GW" }), {
-        status: 404,
-        headers: { "Content-Type": "application/json" }
-      });
-    }
-
-    const liveMap = {};
-    if (liveObj && Array.isArray(liveObj.elements)) {
-      for (const el of liveObj.elements) {
-        const st = el.stats || {};
-        liveMap[el.id] = {
-          pts: Number(st.total_points || 0),
-          mins: Number(st.minutes || 0),
-          g: Number(st.goals_scored || 0),
-          a: Number(st.assists || 0),
-          b: Number(st.bonus || 0),
-          rc: Number(st.red_cards || 0)
-        };
-      }
-    }
-
-    const elById = (boot && boot.elById) || {};
-    const sortedPicks = picksObj.picks.slice().sort((a, b) => Number(a.position) - Number(b.position));
     const startersByPos = { 1: [], 2: [], 3: [], 4: [] };
     const benchList = [];
-
-    let liveSum = 0;
-    let benchSum = 0;
     let captainObj = null;
     let topScorerObj = null;
 
-    const allCards = [];
-    for (const pk of sortedPicks) {
-      const eid = Number(pk.element);
-      const meta = elById[eid] || { n: `#${eid}`, p: pk.position === 1 || pk.position === 12 ? 1 : 3, t: "", tc: 0, code: 0 };
-      const ls = liveMap[eid] || { pts: 0, mins: 0, g: 0, a: 0, b: 0, rc: 0 };
-      const mult = Number(pk.multiplier || 0);
-      const isBench = Number(pk.position) > 11;
-      const shownPts = isBench ? ls.pts : (mult > 0 ? ls.pts * mult : ls.pts);
-
-      if (mult > 0) liveSum += ls.pts * mult;
-      if (isBench) benchSum += ls.pts;
-
-      const card = {
-        id: eid,
-        name: meta.n,
-        pos: meta.p,
-        club: meta.t,
-        tc: meta.tc,
-        code: meta.code,
-        basePts: ls.pts,
-        shownPts,
-        mins: ls.mins,
-        g: ls.g,
-        a: ls.a,
-        b: ls.b,
-        rc: ls.rc,
-        mult,
-        isCap: Boolean(pk.is_captain),
-        isVc: Boolean(pk.is_vice_captain),
-        isBench
-      };
-      allCards.push(card);
-
-      if (isBench) {
-        benchList.push(card);
+    for (const c of model.cards) {
+      if (c.isBench) {
+        benchList.push(c);
       } else {
-        (startersByPos[card.pos] || startersByPos[3]).push(card);
-        if (card.isCap) captainObj = card;
-        if (!topScorerObj || card.shownPts > topScorerObj.shownPts) topScorerObj = card;
+        (startersByPos[c.pos] || startersByPos[3]).push(c);
+        if (c.isCap) captainObj = c;
+        if (!topScorerObj || c.shownPts > topScorerObj.shownPts) topScorerObj = c;
       }
     }
 
-    const heroPlayer = (topScorerObj && topScorerObj.shownPts >= 7) ? topScorerObj : (captainObj || topScorerObj || allCards[0]);
-    const heroLabel = (heroPlayer && topScorerObj && heroPlayer.id === topScorerObj.id && !heroPlayer.isCap && topScorerObj.shownPts >= 7)
+    const heroPlayer = (topScorerObj && topScorerObj.shownPts >= 7)
+      ? topScorerObj
+      : (captainObj || topScorerObj || model.cards[0] || null);
+    const heroLabel = (heroPlayer && topScorerObj && heroPlayer === topScorerObj && !heroPlayer.isCap && topScorerObj.shownPts >= 7)
       ? "STAR OF GW"
       : "CAPTAIN";
 
+    // Fetch all unique HD club shirt PNGs from YOUR Cloudflare site (fast & never blocked!)
     const shirtKeySet = new Set();
-    for (const c of allCards) {
+    for (const c of model.cards) {
       if (c.tc > 0) shirtKeySet.add(`${c.tc}_${c.pos === 1 ? 1 : 0}`);
     }
-
     const shirtMap = {};
-    const fetchTasks = Array.from(shirtKeySet).map(async (k) => {
+    const tasks = Array.from(shirtKeySet).map(async (k) => {
       const [tc, isGk] = k.split("_");
-      const url = `${SITE_URL}/assets/shirts/shirt_${tc}${isGk === "1" ? "_1" : ""}.png`;
-      shirtMap[k] = await fetchImageDataUri(url, 2500);
+      shirtMap[k] = await fetchImageDataUri(`${SITE_URL}/assets/shirts/shirt_${tc}${isGk === "1" ? "_1" : ""}.png`, 2400);
     });
 
+    // Optional real cutout face photo for hero player (if heroCode passed)
     let heroPhotoUri = null;
-    if (heroPlayer && heroPlayer.code > 0) {
-      fetchTasks.push((async () => {
+    if (model.heroCode > 0) {
+      tasks.push((async () => {
         heroPhotoUri = await fetchImageDataUri(
-          `https://resources.premierleague.com/premierleague/photos/players/250x250/p${heroPlayer.code}.png`,
-          2800
+          `https://resources.premierleague.com/premierleague/photos/players/250x250/p${model.heroCode}.png`,
+          2200
         );
-        if (!heroPhotoUri) {
-          heroPhotoUri = await fetchImageDataUri(
-            `https://resources.premierleague.com/premierleague/photos/players/110x140/p${heroPlayer.code}.png`,
-            2200
-          );
-        }
       })());
     }
-    await Promise.all(fetchTasks);
-
-    const eh = picksObj.entry_history || {};
-    const hits = Number(eh.event_transfers_cost || 0);
-    const officialRaw = Number(eh.points || 0);
-    const usedRaw = liveSum > 0 ? Math.max(officialRaw, liveSum) : officialRaw;
-    const netGw = usedRaw - hits;
-    let overallPts = Number(eh.total_points || entry.summary_overall_points || 0);
-    if (usedRaw > officialRaw) overallPts += (usedRaw - officialRaw);
-    const overallRank = eh.overall_rank || entry.summary_overall_rank || 0;
-
-    const evMeta = boot && boot.eventsById ? boot.eventsById[gw] : null;
-    const isFinal = Boolean(evMeta && evMeta.finished && evMeta.data_checked);
-    const chipCode = String(picksObj.active_chip || "").toLowerCase();
-    const chipName = CHIP_LABELS[chipCode] || "";
-    const isBB = chipCode === "bboost";
-
-    const teamName = cleanTxt(entry.name || `Team #${fid}`, 24);
-    const mgrName = cleanTxt(`${entry.player_first_name || ""} ${entry.player_last_name || ""}`.trim() || `ID ${fid}`, 26);
+    await Promise.all(tasks);
 
     const getShirt = (c) => shirtMap[`${c.tc}_${c.pos === 1 ? 1 : 0}`] || null;
     const formationRows = [1, 2, 3, 4].filter(p => startersByPos[p].length > 0);
+    const chipName = CHIP_LABELS[model.chipCode] || "";
+    const isBB = model.chipCode === "bboost";
 
     const cardTree = h("div", {
       width: 1080,
@@ -406,6 +481,7 @@ export default async function handler(request) {
       color: "#f8fafc",
       padding: "26px 30px 22px"
     },
+      // HEADER
       h("div", {
         width: "100%",
         height: 220,
@@ -430,22 +506,22 @@ export default async function handler(request) {
             h("div", { alignItems: "center", gap: 10, marginBottom: 6 },
               h("div", {
                 fontSize: 13, fontWeight: 700, letterSpacing: 1,
-                color: isFinal ? "#041017" : "#25e4a7",
-                backgroundColor: isFinal ? "#facc15" : "rgba(37, 228, 167, 0.16)",
-                border: isFinal ? "1px solid #facc15" : "1px solid rgba(37, 228, 167, 0.45)",
+                color: model.isFinal ? "#041017" : "#25e4a7",
+                backgroundColor: model.isFinal ? "#facc15" : "rgba(37, 228, 167, 0.16)",
+                border: model.isFinal ? "1px solid #facc15" : "1px solid rgba(37, 228, 167, 0.45)",
                 borderRadius: 999, padding: "4px 12px"
-              }, `GW ${gw} - ${isFinal ? "FINAL" : "LIVE"}`),
+              }, `GW ${model.gw} - ${model.isFinal ? "FINAL" : "LIVE"}`),
 
               chipName ? h("div", {
                 fontSize: 13, fontWeight: 700, color: "#120d02",
                 backgroundColor: "#f59e0b", borderRadius: 999, padding: "4px 12px"
               }, chipName) : null,
 
-              h("div", { fontSize: 13, fontWeight: 700, color: "#64748b" }, `ID ${fid}`)
+              model.fid ? h("div", { fontSize: 13, fontWeight: 700, color: "#64748b" }, `ID ${model.fid}`) : null
             ),
 
-            h("div", { fontSize: 34, fontWeight: 700, color: "#ffffff", lineHeight: 1.08 }, teamName),
-            h("div", { fontSize: 16, fontWeight: 500, color: "#94a3b8", marginTop: 3 }, mgrName)
+            h("div", { fontSize: 34, fontWeight: 700, color: "#ffffff", lineHeight: 1.08 }, model.teamName),
+            h("div", { fontSize: 16, fontWeight: 500, color: "#94a3b8", marginTop: 3 }, model.mgrName || "Fantasy Addicts Manager")
           ),
 
           h("div", { gap: 12, marginTop: 10 },
@@ -455,8 +531,8 @@ export default async function handler(request) {
               border: "1.5px solid rgba(0, 229, 255, 0.45)",
               borderRadius: 14, padding: "8px 18px", minWidth: 165
             },
-              h("div", { fontSize: 11, fontWeight: 700, color: "#7dd3fc", letterSpacing: 0.8 }, hits > 0 ? `GW SCORE (-${hits})` : "GW SCORE"),
-              h("div", { fontSize: 30, fontWeight: 700, color: "#00e5ff", lineHeight: 1.1 }, `${netGw}`)
+              h("div", { fontSize: 11, fontWeight: 700, color: "#7dd3fc", letterSpacing: 0.8 }, model.hits > 0 ? `GW SCORE (-${model.hits})` : "GW SCORE"),
+              h("div", { fontSize: 30, fontWeight: 700, color: "#00e5ff", lineHeight: 1.1 }, `${model.netGw}`)
             ),
 
             h("div", {
@@ -466,7 +542,7 @@ export default async function handler(request) {
               borderRadius: 14, padding: "8px 18px", minWidth: 175
             },
               h("div", { fontSize: 11, fontWeight: 700, color: "#94a3b8", letterSpacing: 0.8 }, "OVERALL PTS"),
-              h("div", { fontSize: 28, fontWeight: 700, color: "#ffffff", lineHeight: 1.1 }, fmtNum(overallPts))
+              h("div", { fontSize: 28, fontWeight: 700, color: "#ffffff", lineHeight: 1.1 }, fmtNum(model.overallPts))
             ),
 
             h("div", {
@@ -476,7 +552,7 @@ export default async function handler(request) {
               borderRadius: 14, padding: "8px 18px", minWidth: 215
             },
               h("div", { fontSize: 11, fontWeight: 700, color: "#fde047", letterSpacing: 0.8 }, "OVERALL RANK"),
-              h("div", { fontSize: 28, fontWeight: 700, color: "#facc15", lineHeight: 1.1 }, `#${fmtNum(overallRank)}`)
+              h("div", { fontSize: 28, fontWeight: 700, color: "#facc15", lineHeight: 1.1 }, `#${fmtNum(model.overallRank)}`)
             )
           )
         ),
@@ -509,8 +585,8 @@ export default async function handler(request) {
 
           imgNode(
             heroPhotoUri || getShirt(heroPlayer) || makeFallbackJerseySvg(heroPlayer.pos === 1),
-            heroPhotoUri ? 132 : 90,
-            heroPhotoUri ? 132 : 104,
+            heroPhotoUri ? 132 : 94,
+            heroPhotoUri ? 132 : 108,
             { marginTop: 18 }
           ),
 
@@ -528,6 +604,7 @@ export default async function handler(request) {
         ) : null
       ),
 
+      // EMERALD PITCH
       h("div", {
         width: "100%",
         flex: 1,
@@ -578,6 +655,7 @@ export default async function handler(request) {
         )
       ),
 
+      // BENCH
       h("div", {
         width: "100%",
         flexDirection: "column",
@@ -593,7 +671,7 @@ export default async function handler(request) {
           marginBottom: 10
         },
           h("div", { fontSize: 13, fontWeight: 700, letterSpacing: 1.2, color: isBB ? "#facc15" : "#94a3b8" },
-            isBB ? `BENCH BOOST ACTIVE (+${benchSum} PTS)` : `SUBSTITUTES (${benchSum} PTS)`
+            isBB ? `BENCH BOOST ACTIVE (+${model.benchSum} PTS)` : `SUBSTITUTES (${model.benchSum} PTS)`
           ),
           h("div", { fontSize: 13, fontWeight: 700, color: "#00e5ff", letterSpacing: 0.8 }, "FANTASY ADDICTS - @FantasyAddicts")
         ),
@@ -615,7 +693,7 @@ export default async function handler(request) {
       status: 200,
       headers: {
         "Content-Type": "image/png",
-        "Cache-Control": "public, max-age=30, s-maxage=30"
+        "Cache-Control": "public, max-age=60, s-maxage=60"
       }
     });
   } catch (err) {
