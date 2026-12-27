@@ -131,7 +131,7 @@ async function fetchImageDataUri(url, timeoutMs = 1700) {
       return null;
     }
     const ab = await res.arrayBuffer();
-    if (!ab || ab.byteLength < 100 || ab.byteLength > 450000) return null;
+    if (!ab || ab.byteLength < 100 || ab.byteLength > 750000) return null;
     const u8 = new Uint8Array(ab);
     const mime = detectMime(u8);
     if (!mime) {
@@ -210,39 +210,66 @@ async function getElementPhotoMaps(bypassCache = false) {
     const data = await res.json();
     const byNameClub = {};
     const byName = {};
+    const altByNameClub = {};
+    const altByName = {};
+    const altByCode = {};
     const elObj = (data && data.el) || {};
+    const rawAlts = (data && data.alt_photos && typeof data.alt_photos === "object") ? data.alt_photos : {};
     let totalRows = 0;
     let codeCount = 0;
+    let altCount = 0;
     for (const k of Object.keys(elObj)) {
       totalRows++;
       const row = elObj[k];
       if (!Array.isArray(row) || row.length < 6) continue;
       const code = Number(row[5] || 0);
-      if (code <= 0) continue;
-      codeCount++;
       const nm = String(row[0] || "").trim().toLowerCase();
       const nmA = normName(row[0]);
       const nmShort = nm.slice(0, 14);
       const nmAShort = nmA.slice(0, 14);
       const cl = String(row[2] || "").trim().toUpperCase();
-      if (nm) {
-        if (cl) {
-          byNameClub[`${nm}|${cl}`] = code;
-          byNameClub[`${nmShort}|${cl}`] = code;
-          byNameClub[`${nmA}|${cl}`] = code;
-          byNameClub[`${nmAShort}|${cl}`] = code;
+      if (code > 0) {
+        codeCount++;
+        if (nm) {
+          if (cl) {
+            byNameClub[`${nm}|${cl}`] = code;
+            byNameClub[`${nmShort}|${cl}`] = code;
+            byNameClub[`${nmA}|${cl}`] = code;
+            byNameClub[`${nmAShort}|${cl}`] = code;
+          }
+          if (!byName[nm]) byName[nm] = code;
+          if (!byName[nmShort]) byName[nmShort] = code;
+          if (!byName[nmA]) byName[nmA] = code;
+          if (!byName[nmAShort]) byName[nmAShort] = code;
         }
-        if (!byName[nm]) byName[nm] = code;
-        if (!byName[nmShort]) byName[nmShort] = code;
-        if (!byName[nmA]) byName[nmA] = code;
-        if (!byName[nmAShort]) byName[nmAShort] = code;
+      }
+      const altU = String(rawAlts[String(k)] || "").trim();
+      if (altU.startsWith("http")) {
+        altCount++;
+        if (code > 0) altByCode[code] = altU;
+        if (nm) {
+          if (cl) {
+            altByNameClub[`${nm}|${cl}`] = altU;
+            altByNameClub[`${nmShort}|${cl}`] = altU;
+            altByNameClub[`${nmA}|${cl}`] = altU;
+            altByNameClub[`${nmAShort}|${cl}`] = altU;
+          }
+          if (!altByName[nm]) altByName[nm] = altU;
+          if (!altByName[nmShort]) altByName[nmShort] = altU;
+          if (!altByName[nmA]) altByName[nmA] = altU;
+          if (!altByName[nmAShort]) altByName[nmAShort] = altU;
+        }
       }
     }
     const packed = {
       byNameClub,
       byName,
+      altByNameClub,
+      altByName,
+      altByCode,
       totalRows,
       codeCount,
+      altCount,
       gw: data && data.gw,
       photoTpls: Array.isArray(data && data.photo_tpls) ? data.photo_tpls : []
     };
@@ -273,20 +300,46 @@ function lookupPlayerPhotoCode(player, maps) {
   );
 }
 
-async function fetchPlayerCutoutUri(code, tpls) {
+function lookupPlayerAltUrl(player, maps) {
+  if (!player || !maps) return "";
+  const nm = String(player.name || "").trim().toLowerCase();
+  const nmA = normName(player.name);
+  const cl = String(player.club || "").trim().toUpperCase();
+  return String(
+    maps.altByNameClub[`${nm}|${cl}`] ||
+    maps.altByNameClub[`${nmA}|${cl}`] ||
+    (player.photoCode > 0 ? maps.altByCode[player.photoCode] : "") ||
+    maps.altByName[nm] ||
+    maps.altByName[nmA] ||
+    ""
+  );
+}
+
+async function fetchPlayerCutoutUri(code, tpls, altUrl = "") {
+  // [1] Verified alt photo (e.g. ESPN transparent cutout or verified PL folder) FIRST!
+  if (altUrl && altUrl.startsWith("http")) {
+    const uAlt = await fetchImageDataUri(altUrl, 1700);
+    if (uAlt) return uAlt;
+  }
   const c = Number(code || 0);
   if (c <= 0) return null;
-  // Try at most 2 fastest confirmed templates (newest season CDN -> legacy fallback) to stay <2.2s total!
-  const primary = tpls[0] || "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png";
-  let uri = await fetchImageDataUri(primary.replace("{c}", String(c)), 1600);
-  if (uri) return uri;
-  const fallback = tpls.find(t => t !== primary && t.includes("/premierleague/")) ||
-                   tpls[1] ||
-                   "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png";
-  if (fallback && fallback !== primary) {
-    uri = await fetchImageDataUri(fallback.replace("{c}", String(c)), 1200);
+
+  // [2] Cross-generation sweep (1 per generation: pl26 -> pl25 -> legacy) so no season is ever skipped!
+  const list = [];
+  const primary = (tpls && tpls[0]) || "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png";
+  list.push(primary);
+  const pl25 = (tpls || []).find(t => t.includes("/premierleague25/") && t !== primary) ||
+               "https://resources.premierleague.com/premierleague25/photos/players/250x250/{c}.png";
+  if (!list.includes(pl25)) list.push(pl25);
+  const legacy = (tpls || []).find(t => t.includes("/premierleague/") && t !== primary) ||
+                 "https://resources.premierleague.com/premierleague/photos/players/110x140/p{c}.png";
+  if (!list.includes(legacy)) list.push(legacy);
+
+  for (let i = 0; i < list.length; i++) {
+    const uri = await fetchImageDataUri(list[i].replace("{c}", String(c)), i === 0 ? 1500 : 1100);
+    if (uri) return uri;
   }
-  return uri;
+  return null;
 }
 
 function makeFallbackJerseySvg(isGk) {
@@ -530,6 +583,7 @@ export default async function handler(request) {
         feed_gw: maps ? maps.gw : null,
         total_players_in_feed: maps ? maps.totalRows : 0,
         players_with_photo_code: maps ? maps.codeCount : 0,
+        players_with_alt_espn_photo: maps ? maps.altCount : 0,
         probe_code: globalThis.__faTplCache ? globalThis.__faTplCache.probeCode : null,
         selected_templates: tpls.slice(0, 3),
         cdn_probe_matrix: globalThis.__faTplCache ? globalThis.__faTplCache.results : []
@@ -579,25 +633,33 @@ export default async function handler(request) {
     const liveTpls = await detectLivePhotoTemplates(codeMaps);
     for (const c of model.cards) {
       c.photoCode = lookupPlayerPhotoCode(c, codeMaps);
+      c.altUrl = lookupPlayerAltUrl(c, codeMaps);
+      c.faceKey = c.altUrl || (c.photoCode > 0 ? String(c.photoCode) : "");
     }
     const resolvedHeroCode = model.heroCode > 0 ? model.heroCode : (heroPlayer ? (heroPlayer.photoCode || 0) : 0);
+    const resolvedHeroAlt = heroPlayer ? (heroPlayer.altUrl || "") : (resolvedHeroCode > 0 && codeMaps ? (codeMaps.altByCode[resolvedHeroCode] || "") : "");
+    const resolvedHeroKey = resolvedHeroAlt || (resolvedHeroCode > 0 ? String(resolvedHeroCode) : "");
 
-    // Phase 1: Fetch ONLY unique player cutout photos in parallel
-    const uniqueCodes = new Set();
+    // Phase 1: Fetch ONLY unique player cutout photos (altUrl / ESPN or cross-gen PL CDN) in parallel
+    const uniqueTargets = new Map();
     for (const c of model.cards) {
-      if (c.photoCode > 0) uniqueCodes.add(c.photoCode);
+      if (c.faceKey && !uniqueTargets.has(c.faceKey)) {
+        uniqueTargets.set(c.faceKey, { code: c.photoCode, altUrl: c.altUrl });
+      }
     }
-    if (resolvedHeroCode > 0) uniqueCodes.add(resolvedHeroCode);
+    if (resolvedHeroKey && !uniqueTargets.has(resolvedHeroKey)) {
+      uniqueTargets.set(resolvedHeroKey, { code: resolvedHeroCode, altUrl: resolvedHeroAlt });
+    }
 
     const faceMap = {};
-    await Promise.all(Array.from(uniqueCodes).map(async (fc) => {
-      faceMap[fc] = await fetchPlayerCutoutUri(fc, liveTpls);
+    await Promise.all(Array.from(uniqueTargets.entries()).map(async ([fkey, meta]) => {
+      faceMap[fkey] = await fetchPlayerCutoutUri(meta.code, liveTpls, meta.altUrl);
     }));
 
     // Phase 2: Fallback club shirts ONLY for players whose face photo was unavailable
     const missingShirtKeys = new Set();
     for (const c of model.cards) {
-      if (!(c.photoCode > 0 && faceMap[c.photoCode]) && c.tc > 0) {
+      if (!(c.faceKey && faceMap[c.faceKey]) && c.tc > 0) {
         missingShirtKeys.add(`${c.tc}_${c.pos === 1 ? 1 : 0}`);
       }
     }
@@ -609,9 +671,9 @@ export default async function handler(request) {
       }));
     }
 
-    const heroPhotoUri = (resolvedHeroCode > 0 && faceMap[resolvedHeroCode]) ? faceMap[resolvedHeroCode] : null;
-    const getPlayerPic = (c) => (c.photoCode > 0 && faceMap[c.photoCode])
-      ? faceMap[c.photoCode]
+    const heroPhotoUri = (resolvedHeroKey && faceMap[resolvedHeroKey]) ? faceMap[resolvedHeroKey] : null;
+    const getPlayerPic = (c) => (c.faceKey && faceMap[c.faceKey])
+      ? faceMap[c.faceKey]
       : (shirtMap[`${c.tc}_${c.pos === 1 ? 1 : 0}`] || null);
 
     const formationRows = [1, 2, 3, 4].filter(p => startersByPos[p].length > 0);
