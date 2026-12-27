@@ -139,15 +139,21 @@ async function getElementPhotoMaps(bypassCache = false) {
       if (code <= 0) continue;
       codeCount++;
       const nm = String(row[0] || "").trim().toLowerCase();
+      const nmA = normName(row[0]);
       const nmShort = nm.slice(0, 14);
+      const nmAShort = nmA.slice(0, 14);
       const cl = String(row[2] || "").trim().toUpperCase();
       if (nm) {
         if (cl) {
           byNameClub[`${nm}|${cl}`] = code;
           byNameClub[`${nmShort}|${cl}`] = code;
+          byNameClub[`${nmA}|${cl}`] = code;
+          byNameClub[`${nmAShort}|${cl}`] = code;
         }
         if (!byName[nm]) byName[nm] = code;
         if (!byName[nmShort]) byName[nmShort] = code;
+        if (!byName[nmA]) byName[nmA] = code;
+        if (!byName[nmAShort]) byName[nmAShort] = code;
       }
     }
     const packed = { byNameClub, byName, totalRows, codeCount, sampleRow, gw: data && data.gw };
@@ -162,31 +168,52 @@ async function getElementPhotoMaps(bypassCache = false) {
   }
 }
 
+function normName(s) {
+  return String(s || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/ß/g, "ss")
+    .replace(/ø/gi, "o")
+    .trim()
+    .toLowerCase();
+}
+
 function lookupPlayerPhotoCode(player, maps) {
   if (!player) return 0;
   if (player.code > 0) return Number(player.code);
   if (!maps) return 0;
   const nm = String(player.name || "").trim().toLowerCase();
+  const nmA = normName(player.name);
   const cl = String(player.club || "").trim().toUpperCase();
-  return Number(maps.byNameClub[`${nm}|${cl}`] || maps.byName[nm] || 0);
+  return Number(
+    maps.byNameClub[`${nm}|${cl}`] ||
+    maps.byNameClub[`${nmA}|${cl}`] ||
+    maps.byName[nm] ||
+    maps.byName[nmA] ||
+    0
+  );
 }
 
-async function fetchPlayerCutoutUri(code, preferLarge = false) {
+async function fetchPlayerCutoutUri(code) {
   const c = Number(code || 0);
   if (c <= 0) return null;
-  const sz = preferLarge ? "250x250" : "110x140";
-  // Step 1: 2025/26+ Premier League CDN (premierleague25, no "p" prefix)
+  // Step 1: Newest Premier League CDN (premierleague25 ONLY serves 250x250, NOT 110x140!)
   let uri = await fetchImageDataUri(
-    `https://resources.premierleague.com/premierleague25/photos/players/${sz}/${c}.png`,
-    2200
+    `https://resources.premierleague.com/premierleague25/photos/players/250x250/${c}.png`,
+    2500
   );
   if (uri) return uri;
-  // Step 2: Legacy Premier League CDN (premierleague, "p" prefix)
+  // Step 2: Legacy Premier League CDN (250x250)
   uri = await fetchImageDataUri(
-    `https://resources.premierleague.com/premierleague/photos/players/${sz}/p${c}.png`,
+    `https://resources.premierleague.com/premierleague/photos/players/250x250/p${c}.png`,
     2000
   );
-  return uri;
+  if (uri) return uri;
+  // Step 3: Legacy Premier League CDN (110x140)
+  return await fetchImageDataUri(
+    `https://resources.premierleague.com/premierleague/photos/players/110x140/p${c}.png`,
+    1800
+  );
 }
 
 function makeFallbackJerseySvg(isGk) {
@@ -198,8 +225,8 @@ function makeFallbackJerseySvg(isGk) {
 
 function renderPlayerCard(p, shirtUri, isBench = false, rowCount = 4) {
   const cardW = isBench ? 156 : (rowCount >= 5 ? 130 : 148);
-  const shirtW = isBench ? 48 : (rowCount >= 5 ? 52 : 58);
-  const shirtH = isBench ? 56 : (rowCount >= 5 ? 60 : 68);
+  const shirtW = isBench ? 56 : (rowCount >= 5 ? 58 : 66);
+  const shirtH = isBench ? 56 : (rowCount >= 5 ? 58 : 66);
 
   const ptsBg = isBench
     ? (p.sub === -1 ? "#3b1720" : "#1e293b")
@@ -423,8 +450,8 @@ export default async function handler(request) {
     if (isDebug) {
       const maps = await getElementPhotoMaps(true);
       const testCode = (maps && (maps.byName["haaland"] || maps.byName["raya"] || maps.byName["gabriel"])) || 223094;
-      const u25 = `https://resources.premierleague.com/premierleague25/photos/players/110x140/${testCode}.png`;
-      const uOld = `https://resources.premierleague.com/premierleague/photos/players/110x140/p${testCode}.png`;
+      const u25 = `https://resources.premierleague.com/premierleague25/photos/players/250x250/${testCode}.png`;
+      const uOld = `https://resources.premierleague.com/premierleague/photos/players/250x250/p${testCode}.png`;
       const [r25, rOld] = await Promise.all([
         fetch(u25, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0),
         fetch(uOld, { headers: { "User-Agent": "Mozilla/5.0" } }).then(r => r.status).catch(() => 0)
@@ -501,14 +528,14 @@ export default async function handler(request) {
     let heroPhotoUri = null;
     if (resolvedHeroCode > 0) {
       tasks.push((async () => {
-        heroPhotoUri = await fetchPlayerCutoutUri(resolvedHeroCode, true);
+        heroPhotoUri = await fetchPlayerCutoutUri(resolvedHeroCode);
       })());
     }
     if (showPitchFaces) {
       const faceCodes = new Set(model.cards.map(c => c.photoCode).filter(x => x > 0));
       for (const fc of faceCodes) {
         tasks.push((async () => {
-          faceMap[fc] = await fetchPlayerCutoutUri(fc, false);
+          faceMap[fc] = await fetchPlayerCutoutUri(fc);
         })());
       }
     }
