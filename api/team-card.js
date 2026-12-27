@@ -1,5 +1,9 @@
 import { ImageResponse } from "@vercel/og";
 
+export const config = {
+  runtime: "edge"
+};
+
 const FPL_BASE = "https://fantasy.premierleague.com/api";
 const SITE_URL = "https://fantasy-addicts-app.arshama11.workers.dev";
 const FPL_HEADERS = {
@@ -15,7 +19,16 @@ const CHIP_LABELS = {
   manager: "ASSISTANT MGR"
 };
 
-// Satori-safe VNode builder (every div automatically gets display: "flex")
+function bytesToBase64(bytes) {
+  let binary = "";
+  const len = bytes.byteLength;
+  const chunk = 0x8000;
+  for (let i = 0; i < len; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 function h(type, style, ...children) {
   const flat = children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false);
   const props = {};
@@ -72,10 +85,6 @@ async function fetchJson(url, timeoutMs = 7000) {
 
 async function fetchImageDataUri(url, timeoutMs = 2800) {
   if (!url) return null;
-  if (!globalThis.__faImgCache) globalThis.__faImgCache = new Map();
-  const cache = globalThis.__faImgCache;
-  if (cache.has(url)) return cache.get(url);
-
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -83,28 +92,13 @@ async function fetchImageDataUri(url, timeoutMs = 2800) {
       headers: { "User-Agent": FPL_HEADERS["User-Agent"] },
       signal: ctrl.signal
     });
-    if (!res.ok) {
-      cache.set(url, null);
-      return null;
-    }
+    if (!res.ok) return null;
     const ctype = (res.headers.get("content-type") || "image/png").split(";")[0].trim();
-    if (!ctype.startsWith("image/")) {
-      cache.set(url, null);
-      return null;
-    }
+    if (!ctype.startsWith("image/")) return null;
     const ab = await res.arrayBuffer();
-    if (!ab || ab.byteLength < 100 || ab.byteLength > 1500000) {
-      cache.set(url, null);
-      return null;
-    }
-    const b64 = Buffer.from(ab).toString("base64");
-    const uri = `data:${ctype};base64,${b64}`;
-    if (cache.size > 350) {
-      const firstKey = cache.keys().next().value;
-      cache.delete(firstKey);
-    }
-    cache.set(url, uri);
-    return uri;
+    if (!ab || ab.byteLength < 100 || ab.byteLength > 1500000) return null;
+    const b64 = bytesToBase64(new Uint8Array(ab));
+    return `data:${ctype};base64,${b64}`;
   } catch (e) {
     return null;
   } finally {
@@ -112,73 +106,38 @@ async function fetchImageDataUri(url, timeoutMs = 2800) {
   }
 }
 
-async function loadFonts() {
-  if (globalThis.__faFonts) return globalThis.__faFonts;
-  const specs = [
-    { name: "Inter", weight: 500, url: "https://cdn.jsdelivr.net/fontsource/fonts/inter@latest/latin-500-normal.woff" },
-    { name: "Inter", weight: 700, url: "https://cdn.jsdelivr.net/fontsource/fonts/inter@latest/latin-700-normal.woff" },
-    { name: "Inter", weight: 800, url: "https://cdn.jsdelivr.net/fontsource/fonts/inter@latest/latin-800-normal.woff" }
-  ];
-  const loaded = [];
-  await Promise.all(specs.map(async (sp) => {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 3500);
-    try {
-      const r = await fetch(sp.url, { signal: ctrl.signal });
-      if (r.ok) {
-        const data = await r.arrayBuffer();
-        if (data && data.byteLength > 1000) {
-          loaded.push({ name: sp.name, data, weight: sp.weight, style: "normal" });
-        }
-      }
-    } catch (e) {} finally {
-      clearTimeout(timer);
-    }
-  }));
-  if (loaded.length > 0) globalThis.__faFonts = loaded;
-  return loaded;
-}
-
-async function getBootstrapCached() {
-  const now = Date.now();
-  if (globalThis.__faBootCache && (now - globalThis.__faBootCache.ts < 10 * 60 * 1000)) {
-    return globalThis.__faBootCache.data;
-  }
+async function getBootstrap() {
   const boot = await fetchJson(`${FPL_BASE}/bootstrap-static/`, 8000);
-  if (boot && Array.isArray(boot.elements) && Array.isArray(boot.teams)) {
-    const teamById = {};
-    for (const t of boot.teams) {
-      teamById[t.id] = { short: t.short_name || "", code: t.code || 0, name: t.name || "" };
-    }
-    const elById = {};
-    for (const el of boot.elements) {
-      const ti = teamById[el.team] || { short: "", code: 0 };
-      elById[el.id] = {
-        n: el.web_name || `#${el.id}`,
-        p: Number(el.element_type || 3),
-        t: ti.short,
-        tc: Number(el.team_code || ti.code || 0),
-        code: Number(el.code || 0)
-      };
-    }
-    const eventsById = {};
-    let currentGw = 1;
-    for (const ev of (boot.events || [])) {
-      eventsById[ev.id] = { finished: Boolean(ev.finished), data_checked: Boolean(ev.data_checked) };
-      if (ev.is_current) currentGw = Number(ev.id);
-    }
-    const packed = { elById, teamById, eventsById, currentGw };
-    globalThis.__faBootCache = { ts: now, data: packed };
-    return packed;
+  if (!boot || !Array.isArray(boot.elements) || !Array.isArray(boot.teams)) return null;
+  const teamById = {};
+  for (const t of boot.teams) {
+    teamById[t.id] = { short: t.short_name || "", code: t.code || 0, name: t.name || "" };
   }
-  return globalThis.__faBootCache ? globalThis.__faBootCache.data : null;
+  const elById = {};
+  for (const el of boot.elements) {
+    const ti = teamById[el.team] || { short: "", code: 0 };
+    elById[el.id] = {
+      n: el.web_name || `#${el.id}`,
+      p: Number(el.element_type || 3),
+      t: ti.short,
+      tc: Number(el.team_code || ti.code || 0),
+      code: Number(el.code || 0)
+    };
+  }
+  const eventsById = {};
+  let currentGw = 1;
+  for (const ev of (boot.events || [])) {
+    eventsById[ev.id] = { finished: Boolean(ev.finished), data_checked: Boolean(ev.data_checked) };
+    if (ev.is_current) currentGw = Number(ev.id);
+  }
+  return { elById, teamById, eventsById, currentGw };
 }
 
 function makeFallbackJerseySvg(isGk) {
   const fill = isGk ? "#f59e0b" : "#1e3a5f";
   const stroke = isGk ? "#fde68a" : "#38bdf8";
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><path d="M18 10l6-4h16l6 4 14 10-6 10-8-4v30H18V26l-8 4-6-10z" fill="${fill}" stroke="${stroke}" stroke-width="2.5"/></svg>`;
-  return `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
+  return `data:image/svg+xml;base64,${btoa(svg)}`;
 }
 
 function renderPlayerCard(p, shirtUri, isBench = false) {
@@ -279,7 +238,7 @@ function renderPlayerCard(p, shirtUri, isBench = false) {
   );
 }
 
-export async function GET(request) {
+export default async function handler(request) {
   try {
     const { searchParams } = new URL(request.url);
     const fid = String(searchParams.get("id") || "").replace(/\D+/g, "");
@@ -290,14 +249,16 @@ export async function GET(request) {
       );
     }
 
-    const [boot, entry, fonts] = await Promise.all([
-      getBootstrapCached(),
-      fetchJson(`${FPL_BASE}/entry/${fid}/`, 7000),
-      loadFonts()
+    const [boot, entry] = await Promise.all([
+      getBootstrap(),
+      fetchJson(`${FPL_BASE}/entry/${fid}/`, 7000)
     ]);
 
     if (!entry) {
-      return new Response("Entry not found on FPL API", { status: 404 });
+      return new Response(JSON.stringify({ error: "Entry not found on FPL API" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" }
+      });
     }
 
     const gwParam = Number(searchParams.get("gw") || 0);
@@ -309,7 +270,10 @@ export async function GET(request) {
     ]);
 
     if (!picksObj || !Array.isArray(picksObj.picks) || picksObj.picks.length === 0) {
-      return new Response("Squad picks unavailable for this GW", { status: 404 });
+      return new Response(JSON.stringify({ error: "Squad picks unavailable for this GW" }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" }
+      });
     }
 
     const liveMap = {};
@@ -440,7 +404,6 @@ export async function GET(request) {
       flexDirection: "column",
       background: "linear-gradient(160deg, #060e1a 0%, #0a1829 45%, #06121c 100%)",
       color: "#f8fafc",
-      fontFamily: fonts.length ? "Inter" : "sans-serif",
       padding: "26px 30px 22px"
     },
       h("div", {
@@ -644,13 +607,15 @@ export async function GET(request) {
 
     const imgRes = new ImageResponse(cardTree, {
       width: 1080,
-      height: 1340,
-      fonts: fonts.length ? fonts : undefined
+      height: 1340
     });
 
     imgRes.headers.set("Cache-Control", "public, max-age=30, s-maxage=30");
     return imgRes;
   } catch (err) {
-    return new Response(`Card Error: ${err && err.message ? err.message : String(err)}`, { status: 500 });
+    return new Response(
+      JSON.stringify({ error: err && err.message ? err.message : String(err), stack: err && err.stack ? String(err.stack).split("\n").slice(0, 4) : [] }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 }
