@@ -263,6 +263,23 @@ async function getLatestWorkflowRun(ghToken) {
   };
 }
 
+async function cancelWorkflowRun(ghToken, runId) {
+  const url = `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/actions/runs/${runId}/cancel`;
+  try {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Accept": "application/vnd.github+json",
+        "Authorization": `Bearer ${ghToken}`,
+        "User-Agent": "FantasyAddictsGate/3.1"
+      }
+    });
+    return { ok: r.status === 202 || r.ok, status: r.status };
+  } catch (e) {
+    return { ok: false, status: 0, error: String((e && e.message) || e) };
+  }
+}
+
 async function dispatchWorkflowOnce(ghToken) {
   const url = `https://api.github.com/repos/${GH_OWNER}/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`;
   const r = await fetch(url, {
@@ -692,27 +709,51 @@ export default async function handler(req) {
   }
 
   const latestRun = await getLatestWorkflowRun(ghToken);
+  let autoCancelledId = null;
   if (latestRun) {
-    if (latestRun.status === "in_progress" || latestRun.status === "queued" || latestRun.status === "waiting") {
+    const isQueued = latestRun.status === "queued" || latestRun.status === "waiting";
+    const isRunning = latestRun.status === "in_progress";
+    const queuedAgeSec = latestRun.createdMs > 0 ? (nowMs - latestRun.createdMs) / 1000 : 0;
+
+    if (isQueued && queuedAgeSec >= 480 && !dry) {
+      // Auto-recover from GitHub Actions runner queue freeze (>8 min stuck in Queued!)
+      const cRes = await cancelWorkflowRun(ghToken, latestRun.id);
+      autoCancelledId = latestRun.id;
+      if (!cRes.ok) {
+        return jsonRes({
+          ok: true,
+          action: "skip_busy_cancel_failed",
+          cancel_status: cRes.status,
+          pending_reasons: reasons,
+          active_run: latestRun,
+          ...diag,
+          elapsed_ms: Date.now() - t0
+        }, 200);
+      }
+    } else if (isRunning || isQueued) {
       return jsonRes({
         ok: true,
         action: "skip_busy",
         pending_reasons: reasons,
         active_run: latestRun,
+        queued_age_sec: Math.round(queuedAgeSec),
         ...diag,
         elapsed_ms: Date.now() - t0
       }, 200);
-    }
-    const sinceRunSec = (nowMs - Math.max(latestRun.createdMs, latestRun.updatedMs)) / 1000;
-    if (sinceRunSec < minCooldownSec) {
-      return jsonRes({
-        ok: true,
-        action: "skip_cooldown",
-        pending_reasons: reasons,
-        cooldown_remaining_sec: Math.round(minCooldownSec - sinceRunSec),
-        ...diag,
-        elapsed_ms: Date.now() - t0
-      }, 200);
+    } else {
+      // Do NOT enforce cooldown after a cancelled/failed/timed_out run so recovery is instant!
+      const badConclusion = latestRun.conclusion === "cancelled" || latestRun.conclusion === "failure" || latestRun.conclusion === "timed_out";
+      const sinceRunSec = (nowMs - Math.max(latestRun.createdMs, latestRun.updatedMs)) / 1000;
+      if (!badConclusion && sinceRunSec < minCooldownSec) {
+        return jsonRes({
+          ok: true,
+          action: "skip_cooldown",
+          pending_reasons: reasons,
+          cooldown_remaining_sec: Math.round(minCooldownSec - sinceRunSec),
+          ...diag,
+          elapsed_ms: Date.now() - t0
+        }, 200);
+      }
     }
   }
 
@@ -733,6 +774,7 @@ export default async function handler(req) {
     reasons,
     github_status: disp.status,
     github_info: disp.text,
+    auto_cancelled_run_id: autoCancelledId,
     ...diag,
     elapsed_ms: Date.now() - t0
   }, disp.ok ? 200 : 502);
