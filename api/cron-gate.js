@@ -16,9 +16,52 @@ const FPL_HEADERS = {
 };
 
 const ESPN_HEADERS = {
-  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FantasyAddictsGate/2.0",
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) FantasyAddictsGate/3.0",
   "Accept": "application/json"
 };
+
+const TEAM_ALIASES = {
+  manutd: "manchesterunited",
+  manchesterutd: "manchesterunited",
+  mancity: "manchestercity",
+  spurs: "tottenhamhotspur",
+  tottenham: "tottenhamhotspur",
+  wolves: "wolverhamptonwanderers",
+  wolverhampton: "wolverhamptonwanderers",
+  nottmforest: "nottinghamforest",
+  nottm: "nottinghamforest",
+  newcastle: "newcastleunited",
+  westham: "westhamunited",
+  brighton: "brightonandhovealbion",
+  brightonhovealbion: "brightonandhovealbion",
+  brightonandhove: "brightonandhovealbion",
+  leeds: "leedsunited",
+  ipswich: "ipswichtown",
+  leicester: "leicestercity",
+  sheffieldutd: "sheffieldunited",
+  sheffutd: "sheffieldunited",
+  luton: "lutontown",
+  hull: "hullcity",
+  coventry: "coventrycity",
+  westbrom: "westbromwichalbion",
+  boro: "middlesbrough",
+  bournemouth: "bournemouth",
+  sunderland: "sunderland",
+  burnley: "burnley",
+  crystalpalace: "crystalpalace",
+  astonvilla: "astonvilla"
+};
+
+function normTeam(name) {
+  let s = String(name || "").toLowerCase().trim().replace(/&/g, "and");
+  s = s.replace(/[^a-z0-9]+/g, "");
+  s = s.replace(/^(afc|fc)/, "").replace(/(afc|fc)$/, "");
+  return TEAM_ALIASES[s] || s;
+}
+
+function makeMatchKey(hName, aName) {
+  return `${normTeam(hName)}|${normTeam(aName)}`;
+}
 
 function jsonRes(obj, status = 200) {
   return new Response(JSON.stringify(obj, null, 2), {
@@ -92,7 +135,7 @@ async function fetchLiveStatusFromGithub(ghToken) {
   const res = await fetchJsonSafe(url, {
     "Accept": "application/vnd.github.raw+json",
     "Authorization": `Bearer ${ghToken}`,
-    "User-Agent": "FantasyAddictsGate/2.0"
+    "User-Agent": "FantasyAddictsGate/3.0"
   }, 7000);
   if (res.ok && res.data && typeof res.data === "object") {
     return { state: res.data, source: "github", status: res.status };
@@ -119,14 +162,22 @@ async function fetchEspnPlScoreboard(nowMs) {
     const comps = Array.isArray(comp.competitors) ? comp.competitors : [];
     const home = comps.find(c => c.homeAway === "home") || comps[0] || {};
     const away = comps.find(c => c.homeAway === "away") || comps[1] || {};
+    const hTeam = home.team || {};
+    const aTeam = away.team || {};
+    const hName = String(hTeam.displayName || hTeam.shortDisplayName || hTeam.name || "");
+    const aName = String(aTeam.displayName || aTeam.shortDisplayName || aTeam.name || "");
     const stType = (ev.status && ev.status.type) || {};
     const stName = String(stType.name || "");
-    const stState = String(stType.state || "").toLowerCase(); // pre | in | post
+    const stState = String(stType.state || "").toLowerCase();
     const koMs = parseMs(ev.date);
     const isLive = stState === "in" || stName === "STATUS_IN_PROGRESS" || stName === "STATUS_HALFTIME" || stName === "STATUS_FIRST_HALF" || stName === "STATUS_SECOND_HALF";
     const isFinal = stState === "post" || stName === "STATUS_FINAL" || stName === "STATUS_FULL_TIME" || Boolean(stType.completed);
     parsed.push({
       id: String(ev.id || ""),
+      hName,
+      aName,
+      matchKey: makeMatchKey(hName, aName),
+      koIso: String(ev.date || ""),
       koMs,
       koIrYmd: koMs > 0 ? getTehranParts(koMs).ymd : "",
       minsToKo: koMs > 0 ? (koMs - nowMs) / 60000 : 99999,
@@ -135,10 +186,61 @@ async function fetchEspnPlScoreboard(nowMs) {
       isLive,
       isFinal,
       stName,
-      shortName: String(ev.shortName || "")
+      shortName: String(ev.shortName || `${hName} vs ${aName}`)
     });
   }
   return { ok: true, status: res.status, events: parsed };
+}
+
+async function checkEspnRostersReady(espnEventId) {
+  if (!espnEventId) return false;
+  const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/summary?event=${encodeURIComponent(String(espnEventId))}`;
+  const res = await fetchJsonSafe(url, ESPN_HEADERS, 6000);
+  if (!res.ok || !res.data || !Array.isArray(res.data.rosters) || res.data.rosters.length < 2) {
+    return false;
+  }
+  let sidesReady = 0;
+  for (const ros of res.data.rosters.slice(0, 2)) {
+    const entries = Array.isArray(ros.roster) ? ros.roster : [];
+    const starters = entries.filter(p => p && p.starter === true);
+    if (starters.length >= 11) sidesReady++;
+  }
+  return sidesReady >= 2;
+}
+
+function isMatchLineupAlreadySent(chState, fid, matchKey, koMs, nowMs) {
+  const sentSet = new Set((chState.lineups_sent || []).map(String));
+  if (fid && sentSet.has(String(fid))) return true;
+  if (matchKey && sentSet.has(`mk:${matchKey}`)) return true;
+  const luMsgs = (chState.lineup_msgs && typeof chState.lineup_msgs === "object") ? chState.lineup_msgs : {};
+  for (const [k, rec] of Object.entries(luMsgs)) {
+    if (!rec || typeof rec !== "object") continue;
+    if (fid && String(k) === String(fid)) return true;
+    const recMk = String(rec.match_key || "");
+    if (matchKey && recMk && recMk === matchKey) {
+      const recKoMs = parseMs(rec.ko_utc);
+      const recTsMs = Number(rec.ts || 0) * 1000;
+      if (recKoMs > 0 && koMs > 0 && Math.abs(recKoMs - koMs) <= 24 * 3600 * 1000) return true;
+      if (recTsMs > 0 && Math.abs(nowMs - recTsMs) <= 18 * 3600 * 1000) return true;
+    }
+  }
+  return false;
+}
+
+function findLineupRecForMatch(chState, fid, matchKey, koMs, nowMs) {
+  const luMsgs = (chState.lineup_msgs && typeof chState.lineup_msgs === "object") ? chState.lineup_msgs : {};
+  if (fid && luMsgs[String(fid)]) return luMsgs[String(fid)];
+  for (const rec of Object.values(luMsgs)) {
+    if (!rec || typeof rec !== "object") continue;
+    if (matchKey && String(rec.match_key || "") === matchKey) {
+      const recKoMs = parseMs(rec.ko_utc);
+      const recTsMs = Number(rec.ts || 0) * 1000;
+      if ((recKoMs > 0 && koMs > 0 && Math.abs(recKoMs - koMs) <= 24 * 3600 * 1000) || (recTsMs > 0 && Math.abs(nowMs - recTsMs) <= 18 * 3600 * 1000)) {
+        return rec;
+      }
+    }
+  }
+  return null;
 }
 
 async function getLatestWorkflowRun(ghToken) {
@@ -146,7 +248,7 @@ async function getLatestWorkflowRun(ghToken) {
   const res = await fetchJsonSafe(url, {
     "Accept": "application/vnd.github+json",
     "Authorization": `Bearer ${ghToken}`,
-    "User-Agent": "FantasyAddictsGate/2.0"
+    "User-Agent": "FantasyAddictsGate/3.0"
   }, 7000);
   if (!res.ok || !res.data || !Array.isArray(res.data.workflow_runs) || !res.data.workflow_runs.length) {
     return null;
@@ -168,7 +270,7 @@ async function dispatchWorkflowOnce(ghToken) {
     headers: {
       "Accept": "application/vnd.github+json",
       "Authorization": `Bearer ${ghToken}`,
-      "User-Agent": "FantasyAddictsGate/2.0",
+      "User-Agent": "FantasyAddictsGate/3.0",
       "Content-Type": "application/json"
     },
     body: JSON.stringify({
@@ -206,7 +308,6 @@ export default async function handler(req) {
   const ir = getTehranParts(nowMs);
   const utc = getUtcParts(nowMs);
 
-  // 1. Fetch FPL bootstrap-static & current _live_status.json in parallel
   const [bootRes, stateInfo] = await Promise.all([
     fetchJsonSafe("https://fantasy.premierleague.com/api/bootstrap-static/", FPL_HEADERS, 8000),
     fetchLiveStatusFromGithub(ghToken)
@@ -217,7 +318,6 @@ export default async function handler(req) {
   const lastRunMs = parseMs(state.last_run_utc);
   const elapsedMin = lastRunMs > 0 ? (nowMs - lastRunMs) / 60000 : 9999;
 
-  // Determine if FPL API is accessible from Vercel Edge
   let fplOk = Boolean(bootRes.ok && bootRes.data && Array.isArray(bootRes.data.events));
   let fplFxStatus = 0;
   let gw = Number(state.last_gw || 0);
@@ -227,6 +327,8 @@ export default async function handler(req) {
   let dataSource = "fpl";
   let espnStatus = 0;
   let fixturesCount = 0;
+  let unsentLineupsDiag = [];
+  let espnLineupsReady = false;
 
   const reasons = [];
   let minCooldownSec = 90;
@@ -235,6 +337,10 @@ export default async function handler(req) {
     const boot = bootRes.data;
     const events = Array.isArray(boot.events) ? boot.events : [];
     const elements = Array.isArray(boot.elements) ? boot.elements : [];
+    const teamsById = {};
+    for (const tm of (boot.teams || [])) {
+      teamsById[Number(tm.id)] = String(tm.name || tm.short_name || "");
+    }
     const curr = events.find(e => e.is_current) || null;
     const nextEv = events.find(e => e.is_next) || null;
     gw = curr ? Number(curr.id || 0) : gw;
@@ -242,7 +348,7 @@ export default async function handler(req) {
 
     const gwFinishedOfficial = Boolean(curr && curr.finished && curr.data_checked);
     const nextDlMs = parseMs(nextEv && nextEv.deadline_time);
-    const needNextFx = nextGw > 0 && nextGw !== gw && (gwFinishedOfficial || (nextDlMs > 0 && (nextDlMs - nowMs) <= 36 * 3600 * 1000));
+    const needNextFx = nextGw > 0 && nextGw !== gw && (gwFinishedOfficial || (nextDlMs > 0 && (nextDlMs - nowMs) <= 48 * 3600 * 1000));
 
     const fxPromises = gw > 0
       ? [fetchJsonSafe(`https://fantasy.premierleague.com/api/fixtures/?event=${gw}`, FPL_HEADERS, 8000)]
@@ -254,7 +360,6 @@ export default async function handler(req) {
     fplFxStatus = fxResults[0] ? fxResults[0].status : 0;
 
     if (!fxResults[0] || !fxResults[0].ok || !Array.isArray(fxResults[0].data)) {
-      // FPL blocked /fixtures/ -> switch to ESPN fallback cleanly!
       fplOk = false;
     } else {
       const fixtures = fxResults[0].data;
@@ -295,7 +400,7 @@ export default async function handler(req) {
       const prevOff = sameGw ? Number(state.last_finished_count || 0) : 0;
       const prevFxSnap = (sameGw && state.snapshot && state.snapshot.fx) ? state.snapshot.fx : {};
 
-      // A. OFFICIAL PRICE CHANGES (Instant detection at 03:30 AM IRST or whenever any now_cost changes!)
+      // A. OFFICIAL PRICE CHANGES
       const prevPrices = (chState.price_map && typeof chState.price_map === "object") ? chState.price_map : {};
       if (Object.keys(prevPrices).length > 0) {
         let priceChangedCount = 0;
@@ -353,9 +458,7 @@ export default async function handler(req) {
         reasons.push(`gw${gw}_closed_official`);
       }
 
-      // F. OFFICIAL LINEUPS (78m before KO until sent -> retry every 5m; + 1 formation check at 28m..12m pre-KO)
-      const sentLuSet = new Set((chState.lineups_sent || []).map(String));
-      const luMsgs = (chState.lineup_msgs && typeof chState.lineup_msgs === "object") ? chState.lineup_msgs : {};
+      // F. OFFICIAL LINEUPS (Per-match tracking! 78m pre-KO to 25m post-KO; retry every 3.5m until sent)
       let needLineup = false;
       let needLineupEdit = false;
       for (const fx of allFx) {
@@ -364,21 +467,29 @@ export default async function handler(req) {
         const koMs = parseMs(fx.kickoff_time);
         if (koMs <= 0) continue;
         const minsToKo = (koMs - nowMs) / 60000;
-        if (!sentLuSet.has(fid) && minsToKo <= 78 && minsToKo >= -20) {
+        const hNm = teamsById[Number(fx.team_h)] || "";
+        const aNm = teamsById[Number(fx.team_a)] || "";
+        const mk = makeMatchKey(hNm, aNm);
+        const alreadySent = isMatchLineupAlreadySent(chState, fid, mk, koMs, nowMs);
+        if (!alreadySent && minsToKo <= 78 && minsToKo >= -25) {
           needLineup = true;
-        } else if (!fx.started && luMsgs[fid] && Number(luMsgs[fid].edits_done || 0) < 1 && minsToKo <= 28 && minsToKo >= 12) {
-          needLineupEdit = true;
+          unsentLineupsDiag.push(`${hNm} vs ${aNm} (${Math.round(minsToKo)}m)`);
+        } else if (!fx.started && alreadySent && minsToKo <= 35 && minsToKo >= 8) {
+          const rec = findLineupRecForMatch(chState, fid, mk, koMs, nowMs);
+          if (rec && Number(rec.edits_done || 0) < 2 && (rec.has_formation === false || minsToKo <= 25)) {
+            needLineupEdit = true;
+          }
         }
       }
       if (needLineup) {
-        reasons.push("official_lineups_check");
-        minCooldownSec = Math.max(minCooldownSec, 270);
+        reasons.push(`official_lineups_check(${unsentLineupsDiag.length})`);
+        minCooldownSec = Math.max(minCooldownSec, 200);
       } else if (needLineupEdit) {
         reasons.push("lineup_formation_check");
-        minCooldownSec = Math.max(minCooldownSec, 600);
+        minCooldownSec = Math.max(minCooldownSec, 540);
       }
 
-      // G. LIVE MATCH INSTANT EVENTS (Kickoff, Goal, FT, Official Bonus) & 6-MIN HEARTBEAT
+      // G. LIVE MATCH INSTANT EVENTS & 6-MIN HEARTBEAT
       let instantLiveEvent = false;
       for (const fx of fixtures) {
         const fid = String(fx.id || "");
@@ -394,7 +505,6 @@ export default async function handler(req) {
           if (fp && !pf.fp) { reasons.push(`fulltime_fx${fid}`); instantLiveEvent = true; }
           if (fn && !pf.fn) { reasons.push(`official_bonus_fx${fid}`); instantLiveEvent = true; }
         } else if (st && !fn) {
-          // Fixture missing from prevFxSnap while already started -> trigger immediately!
           reasons.push(`live_unsynced_fx${fid}`);
           instantLiveEvent = true;
         }
@@ -421,8 +531,9 @@ export default async function handler(req) {
   }
 
   // ============================================================================
-  // FALLBACK ENGINE: If FPL API returned 403/503 to Vercel Edge, NEVER go blind!
-  // Use ESPN Premier League Scoreboard API (open, never blocks Vercel Edge!)
+  // FALLBACK ENGINE: FPL blocked (403) or post-deadline updating (503) -> ESPN!
+  // Uses EXACT per-match `match_key` matching (NEVER broken 4-hour counter!)
+  // AND checks ESPN /summary directly on Vercel Edge for zero-delay lineups!
   // ============================================================================
   if (!fplOk) {
     dataSource = "espn_fallback";
@@ -433,7 +544,7 @@ export default async function handler(req) {
 
     const liveEvs = evs.filter(e => e.isLive);
     liveCount = liveEvs.length;
-    const imminentEvs = evs.filter(e => !e.isFinal && e.minsToKo <= 78 && e.minsToKo >= -20);
+    const imminentEvs = evs.filter(e => !e.isFinal && e.minsToKo <= 85 && e.minsToKo >= -25);
     const recentFinalEvs = evs.filter(e => e.isFinal && e.koMs > 0 && (nowMs - e.koMs) <= 230 * 60 * 1000);
     const todaysEvs = evs.filter(e => e.koIrYmd === ir.ymd);
 
@@ -467,24 +578,44 @@ export default async function handler(req) {
       minCooldownSec = 75;
     }
 
-    // 2. Pre-match lineups window (78m before KO until sent)
-    if (imminentEvs.length > 0 && !instantEspn) {
-      const luMsgs = (chState.lineup_msgs && typeof chState.lineup_msgs === "object") ? chState.lineup_msgs : {};
-      const recentLuCount = Object.values(luMsgs).filter(rec => rec && (nowMs / 1000 - Number(rec.ts || 0)) <= 4 * 3600).length;
-      if (recentLuCount < imminentEvs.length) {
-        reasons.push(`espn_lineups_check(need:${imminentEvs.length},sent:${recentLuCount})`);
-        minCooldownSec = Math.max(minCooldownSec, 270);
-      } else {
-        const hasPreKoEdit = imminentEvs.some(e => !e.isLive && e.minsToKo <= 28 && e.minsToKo >= 12) &&
-          Object.values(luMsgs).some(rec => rec && Number(rec.edits_done || 0) < 1 && (nowMs / 1000 - Number(rec.ts || 0)) <= 3 * 3600);
-        if (hasPreKoEdit) {
-          reasons.push("espn_lineup_formation_check");
-          minCooldownSec = Math.max(minCooldownSec, 600);
+    // 2. Per-match Official Lineups check (EXACT match_key tracking + live ESPN /summary probe!)
+    if (imminentEvs.length > 0) {
+      const unsentEvs = [];
+      let needEdit = false;
+      for (const ev of imminentEvs) {
+        const sent = isMatchLineupAlreadySent(chState, `espn_${ev.id}`, ev.matchKey, ev.koMs, nowMs);
+        if (!sent) {
+          unsentEvs.push(ev);
+          unsentLineupsDiag.push(`${ev.shortName} (${Math.round(ev.minsToKo)}m)`);
+        } else if (!ev.isLive && ev.minsToKo <= 35 && ev.minsToKo >= 8) {
+          const rec = findLineupRecForMatch(chState, `espn_${ev.id}`, ev.matchKey, ev.koMs, nowMs);
+          if (rec && Number(rec.edits_done || 0) < 2 && (rec.has_formation === false || ev.minsToKo <= 25)) {
+            needEdit = true;
+          }
         }
+      }
+
+      if (unsentEvs.length > 0) {
+        // Probe ESPN /summary for up to 4 unsent imminent matches in parallel (free on Vercel Edge!)
+        const probeRes = await Promise.all(unsentEvs.slice(0, 4).map(e => checkEspnRostersReady(e.id)));
+        espnLineupsReady = probeRes.some(Boolean);
+        const insideOfficial76 = unsentEvs.some(e => e.minsToKo <= 76 && e.minsToKo >= -25);
+        if (espnLineupsReady) {
+          // Confirmed published! Dispatch IMMEDIATELY (60s cooldown)!
+          reasons.push(`espn_lineups_READY(${unsentEvs.length})`);
+          minCooldownSec = 60;
+        } else if (insideOfficial76 && !instantEspn) {
+          // Official PL 75m release window -> poll GitHub every 3.5m so Fixed PulseLive (Tier 1) catches them on time!
+          reasons.push(`espn_lineups_poll_pl(${unsentEvs.length})`);
+          minCooldownSec = Math.max(minCooldownSec, 200);
+        }
+      } else if (needEdit && !instantEspn) {
+        reasons.push("espn_lineup_formation_check");
+        minCooldownSec = Math.max(minCooldownSec, 540);
       }
     }
 
-    // 3. Post-match bonus check (recent final matches within 3.8h)
+    // 3. Post-match bonus check
     if (recentFinalEvs.length > 0 && waitingBonusCount > 0 && elapsedMin >= 15.0) {
       reasons.push(`espn_postmatch_bonus(${waitingBonusCount}wait)`);
       minCooldownSec = Math.max(minCooldownSec, 600);
@@ -505,7 +636,7 @@ export default async function handler(req) {
       minCooldownSec = Math.max(minCooldownSec, 300);
     }
 
-    // 6. Nightly Official Price Changes (03:32 - 03:55 IRST: 1 quick check at 03:32 + 1 backup at 03:44 if needed)
+    // 6. Nightly Official Price Changes (03:32 - 03:55 IRST)
     if (ir.minsOfDay >= (3 * 60 + 32) && ir.minsOfDay <= (3 * 60 + 55)) {
       const lastRunIr = lastRunMs > 0 ? getTehranParts(lastRunMs) : null;
       const ranAfter0331Today = lastRunIr && lastRunIr.ymd === ir.ymd && lastRunIr.minsOfDay >= (3 * 60 + 31);
@@ -545,6 +676,8 @@ export default async function handler(req) {
     live_matches: liveCount,
     waiting_bonus: waitingBonusCount,
     next_ko_mins: nextKoMins,
+    unsent_lineups: unsentLineupsDiag,
+    espn_lineups_ready: espnLineupsReady,
     tehran_time: ir.label
   };
 
@@ -558,7 +691,6 @@ export default async function handler(req) {
     }, 200);
   }
 
-  // Anti-duplicate guard
   const latestRun = await getLatestWorkflowRun(ghToken);
   if (latestRun) {
     if (latestRun.status === "in_progress" || latestRun.status === "queued" || latestRun.status === "waiting") {
