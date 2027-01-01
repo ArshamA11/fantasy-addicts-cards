@@ -479,13 +479,26 @@ export default async function handler(req) {
         }
       }
 
-      // E. GW OPEN & GW CLOSE
+      // E. GW OPEN, GW CLOSE & AUTOMATIC END-OF-GW FINALIZE (with previous-GW catch-up!)
       const currDlMs = parseMs(curr && curr.deadline_time);
+      const finalizedGw = Number(state.gw_finalized_gw || 0);
+      const lastFinAttemptMs = parseMs(state.last_finalize_attempt_utc);
+      const finRetryOk = lastFinAttemptMs <= 0 || (nowMs - lastFinAttemptMs) >= 10 * 60 * 1000;
+      const prevEv = gw > 1 ? (events.find(e => Number(e.id || 0) === (gw - 1)) || null) : null;
+      const prevFinishedOfficial = Boolean(prevEv && prevEv.finished && prevEv.data_checked);
+
+      if (!gwFinishedOfficial && prevFinishedOfficial && finalizedGw < (gw - 1) && finRetryOk) {
+        reasons.push(`gw${gw - 1}_catchup_auto_finalize`);
+        minCooldownSec = 90;
+      }
       if (!gwFinishedOfficial && Number(state.deadline_synced_gw || 0) !== gw && (currDlMs <= 0 || nowMs >= currDlMs)) {
         reasons.push(`gw${gw}_opened`);
       }
       if (gwFinishedOfficial && Number(state.gw_closed_synced_gw || 0) !== gw) {
         reasons.push(`gw${gw}_closed_official`);
+      } else if (gwFinishedOfficial && finalizedGw < gw && finRetryOk) {
+        reasons.push(`gw${gw}_auto_finalize`);
+        minCooldownSec = 90;
       }
 
       // F. OFFICIAL LINEUPS (Per-match tracking! 78m pre-KO to 25m post-KO; retry every 3.5m until sent)
