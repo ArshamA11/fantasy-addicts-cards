@@ -454,10 +454,11 @@ export default async function handler(req) {
         }
       }
 
-      // D. 48h WINDOW OPEN, 2h DEADLINE REMINDER & EXACT DEADLINE CLOSE ALERTS (2m pre-dispatch lead!)
+      // D. 48h WINDOW OPEN, 2h DEADLINE REMINDER, EXACT DEADLINE CLOSE & DEADLINE+10m GOLDEN CUP CHIPS!
       const openedSet = new Set((chState.window_opened_gws || []).map(Number));
       const remSet = new Set((chState.deadline_reminder_gws || []).map(Number));
       const closedSet = new Set((chState.window_closed_gws || []).map(Number));
+      const gcSentSet = new Set((chState.gc_chips_sent_gws || []).map(Number));
       const preLeadMs = 2 * 60 * 1000;
       for (const ev of events) {
         const egw = Number(ev.id || 0);
@@ -465,6 +466,7 @@ export default async function handler(req) {
         if (egw < 1 || dlMs <= 0) continue;
         const openMs = dlMs - 48 * 3600 * 1000;
         const remMs = dlMs - 2 * 3600 * 1000;
+        const gcPostMs = dlMs + 10 * 60 * 1000;
         if (nowMs >= (openMs - preLeadMs) && nowMs < dlMs && !openedSet.has(egw)) {
           reasons.push(`window_open_gw${egw}`);
           minCooldownSec = 75;
@@ -476,6 +478,17 @@ export default async function handler(req) {
         if (nowMs >= (dlMs - preLeadMs) && (nowMs - dlMs) <= 6 * 3600 * 1000 && !closedSet.has(egw)) {
           reasons.push(`window_close_gw${egw}`);
           minCooldownSec = 75;
+        }
+        if (nowMs >= (gcPostMs - preLeadMs) && (nowMs - gcPostMs) <= 6 * 3600 * 1000 && !gcSentSet.has(egw)) {
+          reasons.push(`goldencup_chips_gw${egw}`);
+          // Fast exact hit around +10m; if waiting for late bot sync after +25m, poll every 30m (bot_sync posts immediately on arrival!)
+          if (nowMs <= (dlMs + 14 * 60 * 1000)) {
+            minCooldownSec = Math.min(minCooldownSec, 75);
+          } else if (nowMs <= (dlMs + 25 * 60 * 1000)) {
+            minCooldownSec = Math.max(minCooldownSec, 300);
+          } else {
+            minCooldownSec = Math.max(minCooldownSec, 1800);
+          }
         }
       }
 
