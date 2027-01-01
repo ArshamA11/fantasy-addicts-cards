@@ -135,7 +135,8 @@ async function fetchLiveStatusFromGithub(ghToken) {
   const res = await fetchJsonSafe(url, {
     "Accept": "application/vnd.github.raw+json",
     "Authorization": `Bearer ${ghToken}`,
-    "User-Agent": "FantasyAddictsGate/3.0"
+    "Cache-Control": "no-cache",
+    "User-Agent": "FantasyAddictsGate/3.2"
   }, 7000);
   if (res.ok && res.data && typeof res.data === "object") {
     return { state: res.data, source: "github", status: res.status };
@@ -349,6 +350,7 @@ export default async function handler(req) {
 
   const reasons = [];
   let minCooldownSec = 90;
+  let liveUrgent = false;
 
   if (fplOk) {
     const boot = bootRes.data;
@@ -581,10 +583,14 @@ export default async function handler(req) {
         instantLiveEvent = true;
       }
       // In-match Goal/DefCon/Kickoff/Half-Time Telegram channel alerts are disabled; live website updates stay active above.
-      if (liveCount > 0 && !instantLiveEvent && elapsedMin >= 6.5) {
-        reasons.push(`live_heartbeat_7m(${liveCount}live)`);
+      if (liveCount > 0 && !instantLiveEvent && elapsedMin >= 4.5) {
+        reasons.push(`live_heartbeat_5m(${liveCount}live)`);
+        liveUrgent = true;
       }
-      if (instantLiveEvent) minCooldownSec = 75;
+      if (instantLiveEvent) {
+        liveUrgent = true;
+        minCooldownSec = 60;
+      }
     }
   }
 
@@ -627,10 +633,14 @@ export default async function handler(req) {
       } else if (espnLiveGoals !== stateLiveGoals) {
         reasons.push(`espn_goal_detected(goals:${stateLiveGoals}->${espnLiveGoals})`);
         instantEspn = true;
-      } else if (elapsedMin >= 6.0) {
-        reasons.push(`espn_live_heartbeat(${liveEvs.length}live)`);
+      } else if (elapsedMin >= 4.5) {
+        reasons.push(`espn_live_heartbeat_5m(${liveEvs.length}live)`);
+        liveUrgent = true;
       }
-      if (instantEspn) minCooldownSec = 75;
+      if (instantEspn) {
+        liveUrgent = true;
+        minCooldownSec = 60;
+      }
     } else if (Number(state.last_live_count || 0) > 0) {
       reasons.push("espn_match_finished_wrap");
       minCooldownSec = 75;
@@ -723,6 +733,11 @@ export default async function handler(req) {
     }
   }
 
+  // Never let non-urgent checks (like lineup_formation 540s or bonus_wait 600s) delay an active live-match update!
+  if (liveUrgent) {
+    minCooldownSec = 60;
+  }
+
   const diag = {
     source: dataSource,
     fpl_boot_status: bootRes.status,
@@ -733,6 +748,9 @@ export default async function handler(req) {
     fixtures_count: fixturesCount,
     live_matches: liveCount,
     waiting_bonus: waitingBonusCount,
+    elapsed_min: Number(elapsedMin.toFixed(1)),
+    last_run_tehran: String(state.last_run_tehran || "--"),
+    min_cooldown_sec: minCooldownSec,
     next_ko_mins: nextKoMins,
     unsent_lineups: unsentLineupsDiag,
     espn_lineups_ready: espnLineupsReady,
@@ -756,8 +774,8 @@ export default async function handler(req) {
     const isRunning = latestRun.status === "in_progress";
     const queuedAgeSec = latestRun.createdMs > 0 ? (nowMs - latestRun.createdMs) / 1000 : 0;
 
-    if (isQueued && queuedAgeSec >= 480 && !dry) {
-      // Auto-recover from GitHub Actions runner queue freeze (>8 min stuck in Queued!)
+    if (isQueued && queuedAgeSec >= 210 && !dry) {
+      // Auto-recover from GitHub Actions runner queue freeze (>3.5 min stuck in Queued!)
       const cRes = await cancelWorkflowRun(ghToken, latestRun.id);
       autoCancelledId = latestRun.id;
       if (!cRes.ok) {
