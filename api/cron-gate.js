@@ -459,6 +459,7 @@ export default async function handler(req) {
       const remSet = new Set((chState.deadline_reminder_gws || []).map(Number));
       const closedSet = new Set((chState.window_closed_gws || []).map(Number));
       const gcSentSet = new Set((chState.gc_chips_sent_gws || []).map(Number));
+      const deadlineAppliedGw = Number(state.deadline_applied_gw || 0);
       const preLeadMs = 2 * 60 * 1000;
       for (const ev of events) {
         const egw = Number(ev.id || 0);
@@ -466,6 +467,7 @@ export default async function handler(req) {
         if (egw < 1 || dlMs <= 0) continue;
         const openMs = dlMs - 48 * 3600 * 1000;
         const remMs = dlMs - 2 * 3600 * 1000;
+        const applyMs = dlMs + 60 * 1000;
         const gcPostMs = dlMs + 10 * 60 * 1000;
         if (nowMs >= (openMs - preLeadMs) && nowMs < dlMs && !openedSet.has(egw)) {
           reasons.push(`window_open_gw${egw}`);
@@ -477,6 +479,10 @@ export default async function handler(req) {
         }
         if (nowMs >= (dlMs - preLeadMs) && (nowMs - dlMs) <= 6 * 3600 * 1000 && !closedSet.has(egw)) {
           reasons.push(`window_close_gw${egw}`);
+          minCooldownSec = 75;
+        }
+        if (nowMs >= applyMs && (nowMs - dlMs) <= 6 * 3600 * 1000 && deadlineAppliedGw < egw) {
+          reasons.push(`deadline_apply_bot_submissions_gw${egw}`);
           minCooldownSec = 75;
         }
         if (nowMs >= (gcPostMs - preLeadMs) && (nowMs - gcPostMs) <= 6 * 3600 * 1000 && !gcSentSet.has(egw)) {
