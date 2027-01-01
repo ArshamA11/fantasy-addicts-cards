@@ -548,11 +548,7 @@ export default async function handler(req) {
         reasons.push("official_bonus_landed");
         instantLiveEvent = true;
       }
-      const pendingGoals = Array.isArray(chState.pending_goal_edits) ? chState.pending_goal_edits : [];
-      if (pendingGoals.length > 0 && elapsedMin >= 2.0) {
-        reasons.push(`pending_goal_edit(${pendingGoals.length})`);
-        instantLiveEvent = true;
-      }
+      // In-match Goal/DefCon/Kickoff/Half-Time Telegram channel alerts are disabled; live website updates stay active above.
       if (liveCount > 0 && !instantLiveEvent && elapsedMin >= 6.5) {
         reasons.push(`live_heartbeat_7m(${liveCount}live)`);
       }
