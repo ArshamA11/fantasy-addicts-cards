@@ -435,14 +435,14 @@ export default async function handler(req) {
         minCooldownSec = 300;
       }
 
-      // B. PRICE CHANGE PREDICTIONS (~00:00 AM Tehran -> 20:05 - 22:15 UTC)
-      if (chState.price_pred_date !== utc.ymd && utc.minsOfDay >= (20 * 60 + 5) && utc.minsOfDay <= (22 * 60 + 15)) {
+      // B. PRICE CHANGE PREDICTIONS (Exact 00:00 IRST = 20:30 UTC -> dispatch 2m early at 20:28 UTC)
+      if (chState.price_pred_date !== utc.ymd && utc.minsOfDay >= (20 * 60 + 28) && utc.minsOfDay <= (22 * 60 + 30)) {
         reasons.push(`price_predictions_${utc.ymd}`);
-        minCooldownSec = 240;
+        minCooldownSec = 75;
       }
 
-      // C. DAILY MATCHDAY FIXTURES (09:50 - 23:30 IRST, ONLY if today actually has an upcoming PL match!)
-      if (chState.daily_fixtures_date !== ir.ymd && ir.minsOfDay >= (9 * 60 + 50) && ir.minsOfDay <= (23 * 60 + 30)) {
+      // C. DAILY MATCHDAY FIXTURES (Exact 10:00 IRST -> dispatch 2m early at 09:58 IRST, ONLY if today has PL matches!)
+      if (chState.daily_fixtures_date !== ir.ymd && ir.minsOfDay >= (9 * 60 + 58) && ir.minsOfDay <= (23 * 60 + 30)) {
         const todaysMatches = allFx.filter(fx => {
           const koMs = parseMs(fx.kickoff_time);
           return koMs > 0 && getTehranParts(koMs).ymd === ir.ymd;
@@ -450,20 +450,33 @@ export default async function handler(req) {
         const hasUpcomingToday = todaysMatches.some(fx => parseMs(fx.kickoff_time) > nowMs);
         if (todaysMatches.length > 0 && (hasUpcomingToday || ir.minsOfDay <= (11 * 60 + 30))) {
           reasons.push(`daily_fixtures_${ir.ymd}(${todaysMatches.length}m)`);
-          minCooldownSec = 240;
+          minCooldownSec = 75;
         }
       }
 
-      // D. 48h WINDOW OPEN & DEADLINE CLOSE ALERTS
+      // D. 48h WINDOW OPEN, 2h DEADLINE REMINDER & EXACT DEADLINE CLOSE ALERTS (2m pre-dispatch lead!)
       const openedSet = new Set((chState.window_opened_gws || []).map(Number));
+      const remSet = new Set((chState.deadline_reminder_gws || []).map(Number));
       const closedSet = new Set((chState.window_closed_gws || []).map(Number));
+      const preLeadMs = 2 * 60 * 1000;
       for (const ev of events) {
         const egw = Number(ev.id || 0);
         const dlMs = parseMs(ev.deadline_time);
         if (egw < 1 || dlMs <= 0) continue;
         const openMs = dlMs - 48 * 3600 * 1000;
-        if (nowMs >= openMs && nowMs < dlMs && !openedSet.has(egw)) reasons.push(`window_open_gw${egw}`);
-        if (nowMs >= dlMs && (nowMs - dlMs) <= 6 * 3600 * 1000 && !closedSet.has(egw)) reasons.push(`window_close_gw${egw}`);
+        const remMs = dlMs - 2 * 3600 * 1000;
+        if (nowMs >= (openMs - preLeadMs) && nowMs < dlMs && !openedSet.has(egw)) {
+          reasons.push(`window_open_gw${egw}`);
+          minCooldownSec = 75;
+        }
+        if (nowMs >= (remMs - preLeadMs) && nowMs < (dlMs - 30 * 60 * 1000) && !remSet.has(egw)) {
+          reasons.push(`deadline_reminder_2h_gw${egw}`);
+          minCooldownSec = 75;
+        }
+        if (nowMs >= (dlMs - preLeadMs) && (nowMs - dlMs) <= 6 * 3600 * 1000 && !closedSet.has(egw)) {
+          reasons.push(`window_close_gw${egw}`);
+          minCooldownSec = 75;
+        }
       }
 
       // E. GW OPEN & GW CLOSE
@@ -638,19 +651,19 @@ export default async function handler(req) {
       minCooldownSec = Math.max(minCooldownSec, 600);
     }
 
-    // 4. Daily Matchday Schedule at 10:00 AM Tehran (ONLY if ESPN shows >=1 PL match today!)
-    if (chState.daily_fixtures_date !== ir.ymd && ir.minsOfDay >= (9 * 60 + 50) && ir.minsOfDay <= (23 * 60 + 30)) {
+    // 4. Daily Matchday Schedule at EXACT 10:00 AM Tehran (2m pre-dispatch at 09:58 IRST!)
+    if (chState.daily_fixtures_date !== ir.ymd && ir.minsOfDay >= (9 * 60 + 58) && ir.minsOfDay <= (23 * 60 + 30)) {
       const hasUpcomingToday = todaysEvs.some(e => !e.isFinal && e.minsToKo > 0);
       if (todaysEvs.length > 0 && (hasUpcomingToday || ir.minsOfDay <= (11 * 60 + 30))) {
         reasons.push(`espn_daily_fixtures_${ir.ymd}(${todaysEvs.length}m)`);
-        minCooldownSec = Math.max(minCooldownSec, 240);
+        minCooldownSec = 75;
       }
     }
 
-    // 5. Nightly Price Predictions (~00:00 AM Tehran -> 20:05 - 21:30 UTC)
-    if (chState.price_pred_date !== utc.ymd && utc.minsOfDay >= (20 * 60 + 5) && utc.minsOfDay <= (21 * 60 + 30)) {
+    // 5. Nightly Price Predictions at EXACT 00:00 AM Tehran (20:30 UTC -> 2m pre-dispatch at 20:28 UTC)
+    if (chState.price_pred_date !== utc.ymd && utc.minsOfDay >= (20 * 60 + 28) && utc.minsOfDay <= (22 * 60 + 30)) {
       reasons.push(`espn_price_pred_${utc.ymd}`);
-      minCooldownSec = Math.max(minCooldownSec, 300);
+      minCooldownSec = 75;
     }
 
     // 6. Nightly Official Price Changes (03:32 - 03:55 IRST)
